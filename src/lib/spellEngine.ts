@@ -25,6 +25,7 @@ import {
   RULE_PRESETS,
   SPELL_LEVELS,
 } from "./constants";
+import { sanitizeTableSheet } from "./sheetEngine";
 
 const COSTLY_MATERIAL_REGEX =
   /\b\d[\d,]*\s*(gp|sp|cp|ep|pp)\b|worth at least/i;
@@ -762,6 +763,7 @@ export function validateImportPayload(raw: unknown): GrimoireSnapshot | null {
       concentrationSpell: sanitizeConcentrationSpell(obj.concentrationSpell),
       rollHistory: sanitizeRollHistory(obj.rollHistory),
       config: cleanConfig,
+      sheet: sanitizeTableSheet(obj.sheet),
       updatedAt:
         typeof obj.updatedAt === "string"
           ? obj.updatedAt
@@ -815,6 +817,9 @@ export function validateImportPayload(raw: unknown): GrimoireSnapshot | null {
       concentrationSpell: null,
       rollHistory: [],
       config: cleanConfig,
+      sheet: sanitizeTableSheet(
+        typeof legacyChar.name === "string" ? { name: legacyChar.name } : undefined
+      ),
       updatedAt: new Date().toISOString(),
     };
   }

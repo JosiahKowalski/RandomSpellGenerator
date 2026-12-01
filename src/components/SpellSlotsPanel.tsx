@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { ArrowUpRight, Moon, SlidersHorizontal, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { ArrowUpRight, Dices, Moon, SlidersHorizontal, X } from "lucide-react";
 import { SorceryState, Spell, SpellSlotState } from "../types/spell";
 import {
   getDefaultSorceryPoints,
@@ -7,6 +7,7 @@ import {
   SPELL_LEVELS,
 } from "../lib/constants";
 import { getBaseMaxSlots, getEffectiveMaxSlots } from "../lib/spellEngine";
+import { formatSigned, getConcentrationDC } from "../lib/sheetEngine";
 
 interface SpellSlotsPanelProps {
   casterLevel: number;
@@ -14,6 +15,9 @@ interface SpellSlotsPanelProps {
   sorcery: SorceryState;
   concentrationSpell: string | null;
   concentrationSpellObj: Spell | null;
+  conSaveBonus?: number;
+  warCaster?: boolean;
+  needsHpRest?: boolean;
   lastSlotFlash?: { level: number; seq: number } | null;
   onExpendSlot: (level: number) => void;
   onRecoverSlot: (level: number) => void;
@@ -24,6 +28,7 @@ interface SpellSlotsPanelProps {
   onOpenMetamagic: () => void;
   onLongRest: () => void;
   onDropConcentration: () => void;
+  onConcentrationCheck?: (damage: number) => void;
   onOpenSpell: (spell: Spell) => void;
 }
 
@@ -33,6 +38,9 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
   sorcery,
   concentrationSpell,
   concentrationSpellObj,
+  conSaveBonus = 0,
+  warCaster = false,
+  needsHpRest = false,
   lastSlotFlash,
   onExpendSlot,
   onRecoverSlot,
@@ -43,9 +51,18 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
   onOpenMetamagic,
   onLongRest,
   onDropConcentration,
+  onConcentrationCheck,
   onOpenSpell,
 }) => {
   const [isCustomizing, setIsCustomizing] = useState(false);
+  const [isCheckOpen, setIsCheckOpen] = useState(false);
+  const [checkDamageInput, setCheckDamageInput] = useState("10");
+
+  useEffect(() => {
+    if (!concentrationSpell) {
+      setIsCheckOpen(false);
+    }
+  }, [concentrationSpell]);
 
   const baseMaxMap = getBaseMaxSlots(slotState, casterLevel);
   const effectiveMax = getEffectiveMaxSlots(slotState, casterLevel);
@@ -74,9 +91,12 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
     totalUsed > 0 ||
     totalBonus > 0 ||
     usedSorcery > 0 ||
-    Boolean(concentrationSpell);
+    Boolean(concentrationSpell) ||
+    needsHpRest;
 
   const defaultMap = getDefaultSpellSlots(casterLevel);
+  const parsedDamage = Math.max(0, parseInt(checkDamageInput, 10) || 0);
+  const checkDC = getConcentrationDC(parsedDamage);
 
   return (
     <section
@@ -85,7 +105,7 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
     >
       {/* 1. Concentration Strip (Top of Sticky Combat Rail) */}
       <div
-        className={`px-4 py-3 border-b border-limestone dark:border-charcoal-border flex items-center justify-between gap-2 ${
+        className={`px-4 py-3 border-b border-limestone dark:border-charcoal-border space-y-2.5 ${
           concentrationSpell
             ? "bg-paper dark:bg-obsidian"
             : "bg-transparent"
@@ -93,40 +113,95 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
       >
         {concentrationSpell ? (
           <>
-            <div className="min-w-0 space-y-0.5">
-              <p className="text-[11px] font-semibold text-sienna dark:text-brass">
-                Concentrating
-              </p>
-              <div className="flex items-baseline gap-1.5 min-w-0">
-                {concentrationSpellObj ? (
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-[11px] font-semibold text-sienna dark:text-brass">
+                  Concentrating
+                </p>
+                <div className="flex items-baseline gap-1.5 min-w-0">
+                  {concentrationSpellObj ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenSpell(concentrationSpellObj)}
+                      className="font-serif text-base font-semibold text-ink dark:text-parchment hover:text-lapis dark:hover:text-lapis-dark hover:underline underline-offset-2 truncate text-left"
+                    >
+                      {concentrationSpell}
+                    </button>
+                  ) : (
+                    <span className="font-serif text-base font-semibold text-ink dark:text-parchment truncate">
+                      {concentrationSpell}
+                    </span>
+                  )}
+                  {concentrationSpellObj?.duration && (
+                    <span className="text-xs text-ink-muted dark:text-ash truncate shrink-0">
+                      ({concentrationSpellObj.duration.replace(/^Concentration,\s*/i, "")})
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onConcentrationCheck && (
                   <button
                     type="button"
-                    onClick={() => onOpenSpell(concentrationSpellObj)}
-                    className="font-serif text-base font-semibold text-ink dark:text-parchment hover:text-lapis dark:hover:text-lapis-dark hover:underline underline-offset-2 truncate text-left"
+                    onClick={() => setIsCheckOpen((prev) => !prev)}
+                    className={`h-8 px-2.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap ${
+                      isCheckOpen
+                        ? "border-lapis text-lapis bg-linen dark:border-lapis-dark dark:text-lapis-dark dark:bg-soot"
+                        : "border-limestone dark:border-charcoal-border text-ink dark:text-parchment hover:border-lapis dark:hover:border-lapis-dark"
+                    }`}
                   >
-                    {concentrationSpell}
+                    Check
                   </button>
-                ) : (
-                  <span className="font-serif text-base font-semibold text-ink dark:text-parchment truncate">
-                    {concentrationSpell}
-                  </span>
                 )}
-                {concentrationSpellObj?.duration && (
-                  <span className="text-xs text-ink-muted dark:text-ash truncate shrink-0">
-                    ({concentrationSpellObj.duration.replace(/^Concentration,\s*/i, "")})
-                  </span>
-                )}
+                <button
+                  type="button"
+                  onClick={onDropConcentration}
+                  className="h-8 px-2.5 inline-flex items-center gap-1 rounded-md border border-sienna/40 dark:border-brass/40 text-xs font-medium text-sienna dark:text-brass hover:bg-linen dark:hover:bg-soot transition-colors whitespace-nowrap shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Drop</span>
+                </button>
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onDropConcentration}
-              className="h-8 px-2.5 inline-flex items-center gap-1 rounded-md border border-sienna/40 dark:border-brass/40 text-xs font-medium text-sienna dark:text-brass hover:bg-linen dark:hover:bg-soot transition-colors whitespace-nowrap shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>Drop</span>
-            </button>
+            {isCheckOpen && onConcentrationCheck && (
+              <div className="rounded-md border border-sienna/40 dark:border-brass/40 bg-linen/65 dark:bg-soot p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-ink-muted dark:text-ash">
+                    Concentration Check
+                  </span>
+                  <span className="font-mono tabular-nums font-semibold text-sienna dark:text-brass">
+                    DC {checkDC}
+                    {warCaster ? " · War Caster" : ""}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-ink-muted dark:text-ash shrink-0">
+                    <span>Dmg</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={999}
+                      value={checkDamageInput}
+                      onChange={(e) => setCheckDamageInput(e.target.value)}
+                      className="w-16 h-8 px-2 rounded border border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian font-mono tabular-nums text-xs text-ink dark:text-parchment focus:outline-none focus:ring-2 focus:ring-lapis dark:focus:ring-lapis-dark"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onConcentrationCheck(parsedDamage);
+                      setIsCheckOpen(false);
+                    }}
+                    className="flex-1 h-8 px-2.5 inline-flex items-center justify-center gap-1.5 rounded-md bg-lapis text-white hover:bg-blue-800 dark:bg-lapis-dark dark:text-obsidian dark:hover:bg-blue-300 text-xs font-medium transition-colors whitespace-nowrap"
+                  >
+                    <Dices className="w-3.5 h-3.5" />
+                    <span>Roll CON {formatSigned(conSaveBonus)}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         ) : (
           <p className="text-xs text-ink-muted dark:text-ash">
@@ -168,7 +243,7 @@ export const SpellSlotsPanel: React.FC<SpellSlotsPanelProps> = ({
             type="button"
             onClick={onLongRest}
             disabled={!canRest}
-            title="Restore spell slots & sorcery points, clear temporary slots, and drop concentration"
+            title="Long Rest: restore HP, spell slots & sorcery points, clear Temp HP, temporary slots & death saves, and drop concentration"
             className={`h-8 px-2.5 inline-flex items-center gap-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
               canRest
                 ? "border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian text-ink dark:text-parchment hover:border-lapis dark:hover:border-lapis-dark hover:text-lapis dark:hover:text-lapis-dark"

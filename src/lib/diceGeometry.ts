@@ -82,13 +82,12 @@ export interface BuiltDieBlueprint {
   kind: DieKind;
   geometry: THREE.BufferGeometry;
   materials: THREE.MeshPhysicalMaterial[];
-  hoverMaterials: THREE.MeshPhysicalMaterial[];
-  heldMaterials: THREE.MeshPhysicalMaterial[];
-  droppedMaterials: THREE.MeshPhysicalMaterial[];
+  getHoverMaterials: () => THREE.MeshPhysicalMaterial[];
+  getHeldMaterials: () => THREE.MeshPhysicalMaterial[];
+  getDroppedMaterials: () => THREE.MeshPhysicalMaterial[];
+  getConcealedMaterials: () => THREE.MeshPhysicalMaterial[];
+  disposeVariants: () => void;
   textures: THREE.CanvasTexture[];
-  concealedMaterial: THREE.MeshPhysicalMaterial;
-  concealedMaterials: THREE.MeshPhysicalMaterial[];
-  concealedTexture: THREE.CanvasTexture;
   shape: CANNON.Shape;
   faces: FaceDescriptor[];
   localVertices: THREE.Vector3[];
@@ -101,12 +100,8 @@ export interface BuiltDieBlueprint {
 export function disposeDieBlueprint(bp: BuiltDieBlueprint): void {
   bp.geometry.dispose();
   bp.materials.forEach((m) => m.dispose());
-  bp.hoverMaterials.forEach((m) => m.dispose());
-  bp.heldMaterials.forEach((m) => m.dispose());
-  bp.droppedMaterials.forEach((m) => m.dispose());
   bp.textures.forEach((t) => t.dispose());
-  bp.concealedMaterial.dispose();
-  bp.concealedTexture.dispose();
+  bp.disposeVariants();
 }
 
 function createFaceTexture(
@@ -410,58 +405,89 @@ function makeConcealedBundle(
   materials: THREE.MeshPhysicalMaterial[],
   maxAnisotropy: number
 ): {
-  hoverMaterials: THREE.MeshPhysicalMaterial[];
-  heldMaterials: THREE.MeshPhysicalMaterial[];
-  droppedMaterials: THREE.MeshPhysicalMaterial[];
-  concealedTexture: THREE.CanvasTexture;
-  concealedMaterial: THREE.MeshPhysicalMaterial;
-  concealedMaterials: THREE.MeshPhysicalMaterial[];
+  getHoverMaterials: () => THREE.MeshPhysicalMaterial[];
+  getHeldMaterials: () => THREE.MeshPhysicalMaterial[];
+  getDroppedMaterials: () => THREE.MeshPhysicalMaterial[];
+  getConcealedMaterials: () => THREE.MeshPhysicalMaterial[];
+  disposeVariants: () => void;
 } {
-  // Lightweight emissive/tint variants sharing the exact same GPU CanvasTextures (zero extra canvas draws or uploads)
-  const hoverMaterials = materials.map((m) => {
-    const c = m.clone();
-    c.emissive.setHex(0x1f2f47);
-    return c;
-  });
-  const heldMaterials = materials.map((m) => {
-    const c = m.clone();
-    c.emissive.setHex(0x293b56);
-    return c;
-  });
-  const droppedMaterials = materials.map((m) => {
-    const c = m.clone();
-    c.color.setHex(0x706c68);
-    c.roughness = Math.min(0.76, finish.roughness + 0.24);
-    c.clearcoat = Math.max(0.04, finish.clearcoat * 0.25);
-    c.envMapIntensity = 0.28;
-    return c;
-  });
+  let hoverMaterials: THREE.MeshPhysicalMaterial[] | null = null;
+  let heldMaterials: THREE.MeshPhysicalMaterial[] | null = null;
+  let droppedMaterials: THREE.MeshPhysicalMaterial[] | null = null;
+  let concealedTexture: THREE.CanvasTexture | null = null;
+  let concealedMaterial: THREE.MeshPhysicalMaterial | null = null;
+  let concealedMaterials: THREE.MeshPhysicalMaterial[] | null = null;
 
-  const concealedTexture = createConcealedFaceTexture(
-    finish,
-    shapeType,
-    maxAnisotropy
-  );
-  const concealedMaterial = new THREE.MeshPhysicalMaterial({
-    map: concealedTexture,
-    roughness: Math.min(0.66, finish.roughness + 0.16),
-    metalness: finish.metalness,
-    clearcoat: Math.max(0.1, finish.clearcoat * 0.55),
-    clearcoatRoughness: 0.5,
-    envMapIntensity: 0.5,
-    emissive: new THREE.Color(0x293b56),
-  });
-  const concealedMaterials = Array.from(
-    { length: materials.length },
-    () => concealedMaterial
-  );
   return {
-    hoverMaterials,
-    heldMaterials,
-    droppedMaterials,
-    concealedTexture,
-    concealedMaterial,
-    concealedMaterials,
+    getHoverMaterials: () => {
+      if (!hoverMaterials) {
+        hoverMaterials = materials.map((m) => {
+          const c = m.clone();
+          c.emissive.setHex(0x1f2f47);
+          return c;
+        });
+      }
+      return hoverMaterials;
+    },
+    getHeldMaterials: () => {
+      if (!heldMaterials) {
+        heldMaterials = materials.map((m) => {
+          const c = m.clone();
+          c.emissive.setHex(0x293b56);
+          return c;
+        });
+      }
+      return heldMaterials;
+    },
+    getDroppedMaterials: () => {
+      if (!droppedMaterials) {
+        droppedMaterials = materials.map((m) => {
+          const c = m.clone();
+          c.color.setHex(0x706c68);
+          c.roughness = Math.min(0.76, finish.roughness + 0.24);
+          c.clearcoat = Math.max(0.04, finish.clearcoat * 0.25);
+          c.envMapIntensity = 0.28;
+          return c;
+        });
+      }
+      return droppedMaterials;
+    },
+    getConcealedMaterials: () => {
+      if (!concealedMaterials) {
+        concealedTexture = createConcealedFaceTexture(
+          finish,
+          shapeType,
+          maxAnisotropy
+        );
+        concealedMaterial = new THREE.MeshPhysicalMaterial({
+          map: concealedTexture,
+          roughness: Math.min(0.66, finish.roughness + 0.16),
+          metalness: finish.metalness,
+          clearcoat: Math.max(0.1, finish.clearcoat * 0.55),
+          clearcoatRoughness: 0.5,
+          envMapIntensity: 0.5,
+          emissive: new THREE.Color(0x293b56),
+        });
+        concealedMaterials = Array.from(
+          { length: materials.length },
+          () => concealedMaterial!
+        );
+      }
+      return concealedMaterials;
+    },
+    disposeVariants: () => {
+      hoverMaterials?.forEach((m) => m.dispose());
+      heldMaterials?.forEach((m) => m.dispose());
+      droppedMaterials?.forEach((m) => m.dispose());
+      concealedMaterial?.dispose();
+      concealedTexture?.dispose();
+      hoverMaterials = null;
+      heldMaterials = null;
+      droppedMaterials = null;
+      concealedMaterial = null;
+      concealedMaterials = null;
+      concealedTexture = null;
+    },
   };
 }
 

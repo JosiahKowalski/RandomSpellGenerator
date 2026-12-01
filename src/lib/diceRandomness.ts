@@ -3,6 +3,19 @@ import type { BuiltDieBlueprint, DieKind } from "./diceGeometry";
 
 export type DiceRandomnessEngine = "physics" | "hybrid";
 export type DiceGentleDropMode = "concealed-drop" | "put-back";
+export type ForcedRollMode = "off" | "number" | "max" | "min";
+
+export interface ForcedRollConfig {
+  mode: ForcedRollMode;
+  value: number; // 1..100 when mode === "number"
+  once: boolean; // true = next roll only, false = stay active until turned off
+}
+
+export const DEFAULT_FORCED_ROLL: ForcedRollConfig = {
+  mode: "off",
+  value: 20,
+  once: true,
+};
 
 export interface DiceTraySettings {
   randomnessEngine: DiceRandomnessEngine;
@@ -256,6 +269,56 @@ export function drawCryptoFaceValue(blueprint: BuiltDieBlueprint): number {
   }
   const idx = cryptoRandomInt(blueprint.faces.length);
   return blueprint.faces[idx]!.value;
+}
+
+const DIE_MAX_VALUE: Record<Exclude<DieKind, "d10_tens">, number> = {
+  d4: 4,
+  d6: 6,
+  d8: 8,
+  d10: 10,
+  d12: 12,
+  d20: 20,
+};
+
+/**
+ * Resolves the exact face value to align onto for a predetermined roll preset.
+ * Handles percentile d100 pairs (d10_tens + d10) and clamps numbers to each die's valid range.
+ */
+export function resolveForcedFaceValue(
+  blueprint: BuiltDieBlueprint,
+  forced: ForcedRollConfig,
+  isPercentileOnes = false
+): number | null {
+  if (forced.mode === "off") return null;
+
+  const isPercentile =
+    blueprint.kind === "d10_tens" ||
+    (blueprint.kind === "d10" && isPercentileOnes);
+
+  if (forced.mode === "max") {
+    if (blueprint.kind === "d10_tens") return 0; // "00" + "0" => 100
+    if (isPercentile) return 10; // printed "0"
+    return DIE_MAX_VALUE[blueprint.kind];
+  }
+
+  if (forced.mode === "min") {
+    if (blueprint.kind === "d10_tens") return 0; // "00" + "1" => 1
+    return 1;
+  }
+
+  // mode === "number"
+  const raw = Number.isFinite(forced.value) ? Math.round(forced.value) : 20;
+  if (isPercentile) {
+    const target = Math.max(1, Math.min(100, raw));
+    if (blueprint.kind === "d10_tens") {
+      return target === 100 ? 0 : Math.floor(target / 10) * 10;
+    }
+    const rem = target % 10;
+    return rem === 0 ? 10 : rem;
+  }
+
+  const maxFace = DIE_MAX_VALUE[blueprint.kind];
+  return Math.max(1, Math.min(maxFace, raw));
 }
 
 /**

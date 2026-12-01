@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   ChevronDown,
   Dices,
@@ -8,6 +14,7 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import {
   DICE_FINISHES,
@@ -21,23 +28,46 @@ import {
   TrayInteractionEvent,
 } from "../lib/diceScene";
 import {
+  DEFAULT_FORCED_ROLL,
   DiceTraySettings,
+  ForcedRollConfig,
   loadDiceSettings,
   saveDiceSettings,
 } from "../lib/diceRandomness";
 import { diceAudio } from "../lib/diceAudio";
-import { DiceCastHandoff, Spell, SpellSlotState } from "../types/spell";
+import {
+  DiceCastHandoff,
+  DiceQuickRollCheck,
+  DiceQuickRollHandoff,
+  SavedRollEntry,
+  Spell,
+  SpellSlotState,
+  TableSheetState,
+} from "../types/spell";
+import {
+  applyAdvModeToFormula,
+  resolveFormulaTokens,
+} from "../lib/sheetEngine";
 import { SpellCastTrayPanel } from "./SpellCastTrayPanel";
 import { DiceSettingsModal } from "./DiceSettingsModal";
 
 interface DiceRollerViewProps {
+  isActive: boolean;
   catalog: Spell[];
   knownSpells: Spell[];
   rolledSpells: Spell[];
   casterLevel: number;
   slotState: SpellSlotState;
+  sheet: TableSheetState;
+  onUpdateSheet: (updater: (prev: TableSheetState) => TableSheetState) => void;
+  onOpenSheet: () => void;
+  concentrationSpell: string | null;
+  onDropConcentration: () => void;
+  onResolveDeathSave: (rawD20: number) => void;
   initialCastHandoff: DiceCastHandoff | null;
   onClearInitialCastHandoff: () => void;
+  initialQuickRollHandoff: DiceQuickRollHandoff | null;
+  onClearInitialQuickRollHandoff: () => void;
   onCastSpell: (spell: Spell, slotLevel: number | null) => void;
   onOpenSpell: (spell: Spell) => void;
 }
@@ -58,6 +88,7 @@ interface ParsedRollPlan {
   label: string;
   source: ControlDeckTab;
   showHalf?: boolean;
+  check?: DiceQuickRollCheck;
   terms: RollTermSpec[];
   modifier: number;
   requests: RollDieRequest[];
@@ -88,6 +119,7 @@ interface ResolvedRollRecord {
   label: string;
   total: number;
   showHalf?: boolean;
+  check?: DiceQuickRollCheck;
   modifier: number;
   dice: ResolvedDieDisplay[];
   nat20: boolean;
@@ -179,7 +211,8 @@ function buildPlanFromTerms(
   modifier: number,
   source: ControlDeckTab,
   customLabel?: string,
-  showHalf?: boolean
+  showHalf?: boolean,
+  check?: DiceQuickRollCheck
 ): { plan?: ParsedRollPlan; error?: string } {
   const requests: RollDieRequest[] = [];
   const groupMeta: ParsedRollPlan["groupMeta"] = {};
@@ -244,6 +277,7 @@ function buildPlanFromTerms(
       label,
       source,
       showHalf,
+      check,
       terms,
       modifier,
       requests,
@@ -256,7 +290,8 @@ function parseFormula(
   input: string,
   source: ControlDeckTab = "manual",
   customLabel?: string,
-  showHalf?: boolean
+  showHalf?: boolean,
+  check?: DiceQuickRollCheck
 ): { plan?: ParsedRollPlan; error?: string } {
   const cleaned = input.replace(/\s+/g, "").toLowerCase();
   if (!cleaned) {
@@ -330,7 +365,14 @@ function parseFormula(
     return { error: "Formula must include at least one die (e.g. 1d20+5)." };
   }
 
-  return buildPlanFromTerms(terms, modifier, source, customLabel, showHalf);
+  return buildPlanFromTerms(
+    terms,
+    modifier,
+    source,
+    customLabel,
+    showHalf,
+    check
+  );
 }
 
 function buildPlanFromHand(
@@ -465,6 +507,7 @@ function resolveRollResults(
     label: plan.label,
     total,
     showHalf: plan.showHalf,
+    check: plan.check,
     modifier: plan.modifier,
     dice: resolvedDice,
     nat20,
@@ -478,13 +521,22 @@ function resolveRollResults(
 }
 
 export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
+  isActive,
   catalog,
   knownSpells,
   rolledSpells,
   casterLevel,
   slotState,
+  sheet,
+  onUpdateSheet,
+  onOpenSheet,
+  concentrationSpell,
+  onDropConcentration,
+  onResolveDeathSave,
   initialCastHandoff,
   onClearInitialCastHandoff,
+  initialQuickRollHandoff,
+  onClearInitialQuickRollHandoff,
   onCastSpell,
   onOpenSpell,
 }) => {
@@ -492,6 +544,9 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
   const sceneRef = useRef<DiceTrayScene | null>(null);
   const activePlanRef = useRef<ParsedRollPlan | null>(null);
   const lastSpellPlanRef = useRef<ParsedRollPlan | null>(null);
+  const lastProcessedQuickRollIdRef = useRef<number | null>(null);
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
 
   const [deckTab, setDeckTab] = useState<ControlDeckTab>(
     initialCastHandoff ? "spell" : "manual"
@@ -519,6 +574,9 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
   const [diceSettings, setDiceSettings] = useState<DiceTraySettings>(() =>
     loadDiceSettings()
   );
+  const [forcedRoll, setForcedRoll] = useState<ForcedRollConfig>(() => ({
+    ...DEFAULT_FORCED_ROLL,
+  }));
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [hand, setHand] = useState<Record<BuilderDieType, number>>(() =>
     createEmptyHand()
@@ -569,6 +627,11 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
     setDiceSettings(next);
     saveDiceSettings(next);
     sceneRef.current?.setSettings(next);
+  }, []);
+
+  const handleUpdateForcedRoll = useCallback((next: ForcedRollConfig) => {
+    setForcedRoll(next);
+    sceneRef.current?.setForcedRoll(next);
   }, []);
 
   const flashTrayStatusNote = useCallback((msg: string) => {
@@ -622,6 +685,13 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
     if (record.nat20) {
       diceAudio.playNat20Chime();
     }
+    if (plan.check?.kind === "death-save") {
+      const keptD20 = record.dice.find((d) => d.die === "d20" && !d.dropped);
+      const rawVal = keptD20 ? keptD20.value : record.total;
+      onResolveDeathSave(rawVal);
+      // Prevent accidental single-die nudge from double-logging the same death save
+      activePlanRef.current = { ...plan, check: undefined };
+    }
     sceneRef.current?.setDroppedGroups(
       record.dice.filter((d) => d.dropped).map((d) => d.groupId)
     );
@@ -634,39 +704,6 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
   const handleTrayInteractionRef = useRef<(ev: TrayInteractionEvent) => void>(
     () => {}
   );
-
-  // Mount Three.js + Cannon-es Dice Tray once
-  useEffect(() => {
-    const container = canvasMountRef.current;
-    if (!container) return;
-
-    const tray = new DiceTrayScene(
-      container,
-      finishId,
-      (results) => {
-        handleSettledRef.current(results);
-      },
-      (ev) => {
-        handleTrayInteractionRef.current(ev);
-      },
-      diceSettings
-    );
-    sceneRef.current = tray;
-
-    return () => {
-      tray.dispose();
-      sceneRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    sceneRef.current?.setFinish(finishId);
-  }, [finishId]);
-
-  useEffect(() => {
-    sceneRef.current?.setSettings(diceSettings);
-  }, [diceSettings]);
 
   const executePlan = useCallback(
     (plan: ParsedRollPlan, throwDir?: { x: number; z: number }) => {
@@ -685,6 +722,110 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
     []
   );
 
+  const consumeQuickRollHandoff = useCallback(
+    (handoff: DiceQuickRollHandoff | null) => {
+      if (!handoff || !sceneRef.current) return;
+      if (lastProcessedQuickRollIdRef.current === handoff.id) return;
+      lastProcessedQuickRollIdRef.current = handoff.id;
+
+      setDeckTab("manual");
+      if (handoff.advMode) {
+        setAdvMode(handoff.advMode);
+      }
+      const { plan, error } = parseFormula(
+        handoff.formula,
+        "manual",
+        handoff.label,
+        false,
+        handoff.check
+      );
+      onClearInitialQuickRollHandoff();
+      if (error || !plan) {
+        setFormulaError(error ?? "Could not roll formula.");
+        return;
+      }
+      executePlan(plan);
+    },
+    [executePlan, onClearInitialQuickRollHandoff]
+  );
+
+  // Mount Three.js + Cannon-es Dice Tray once and keep it warm across view switches
+  useEffect(() => {
+    const container = canvasMountRef.current;
+    if (!container) return;
+
+    const tray = new DiceTrayScene(
+      container,
+      finishId,
+      (results) => {
+        handleSettledRef.current(results);
+      },
+      (ev) => {
+        handleTrayInteractionRef.current(ev);
+      },
+      diceSettings,
+      isActiveRef.current
+    );
+    sceneRef.current = tray;
+
+    // Cold-mount fallback: if a quick roll triggered the very first mount before idle prewarm finished,
+    // activate & toss immediately after initialization.
+    if (isActiveRef.current) {
+      tray.setActive(true);
+    }
+
+    return () => {
+      tray.dispose();
+      sceneRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Warm fast-path: resize canvas & launch handed-off quick rolls BEFORE browser paint so transitions are instant
+  useLayoutEffect(() => {
+    const tray = sceneRef.current;
+    if (!tray) return;
+    if (!isActive) {
+      setIsHoldingDie(false);
+      setIsHeldConcealed(false);
+      setHoveredTrayGroupId(null);
+    }
+    const hasPendingQuickRoll = Boolean(
+      isActive &&
+        initialQuickRollHandoff &&
+        lastProcessedQuickRollIdRef.current !== initialQuickRollHandoff.id
+    );
+    tray.setActive(isActive, hasPendingQuickRoll);
+    if (hasPendingQuickRoll) {
+      consumeQuickRollHandoff(initialQuickRollHandoff);
+    }
+  }, [isActive, initialQuickRollHandoff, consumeQuickRollHandoff]);
+
+  // Cold-mount fallback for quick rolls arriving on the exact frame DiceTrayScene was first constructed
+  useEffect(() => {
+    if (
+      isActive &&
+      initialQuickRollHandoff &&
+      lastProcessedQuickRollIdRef.current !== initialQuickRollHandoff.id &&
+      sceneRef.current
+    ) {
+      sceneRef.current.setActive(true, true);
+      consumeQuickRollHandoff(initialQuickRollHandoff);
+    }
+  }, [isActive, initialQuickRollHandoff, consumeQuickRollHandoff]);
+
+  useEffect(() => {
+    sceneRef.current?.setFinish(finishId);
+  }, [finishId]);
+
+  useEffect(() => {
+    sceneRef.current?.setSettings(diceSettings);
+  }, [diceSettings]);
+
+  useEffect(() => {
+    sceneRef.current?.setForcedRoll(forcedRoll);
+  }, [forcedRoll]);
+
   const handleRollHand = useCallback(
     (throwDir?: { x: number; z: number }) => {
       const { plan, error } = buildPlanFromHand(hand, modifier, advMode);
@@ -700,7 +841,8 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
   const handleFormulaSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!formulaInput.trim()) return;
-    const { plan, error } = parseFormula(formulaInput, "manual");
+    const resolved = resolveFormulaTokens(formulaInput, sheet, casterLevel);
+    const { plan, error } = parseFormula(resolved, "manual");
     if (error || !plan) {
       setFormulaError(error ?? "Invalid formula.");
       return;
@@ -712,6 +854,34 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
     const { plan, error } = parseFormula(formula, "manual");
     if (error || !plan) {
       setFormulaError(error ?? "Invalid preset.");
+      return;
+    }
+    executePlan(plan);
+  };
+
+  const handleSavedRollClick = (
+    entry: SavedRollEntry,
+    which: "primary" | "secondary"
+  ) => {
+    const raw = which === "secondary" ? entry.secondaryFormula : entry.formula;
+    const resolved = resolveFormulaTokens(raw, sheet, casterLevel);
+    const withMode =
+      which === "primary"
+        ? applyAdvModeToFormula(resolved, advMode)
+        : resolved;
+    const modeTag =
+      which === "primary" && withMode !== resolved
+        ? advMode === "advantage"
+          ? " (Adv)"
+          : " (Dis)"
+        : "";
+    const label =
+      which === "secondary"
+        ? `${entry.name} · ${entry.secondaryLabel || "Damage"}`
+        : `${entry.name}${modeTag}`;
+    const { plan, error } = parseFormula(withMode, "manual", label);
+    if (error || !plan) {
+      setFormulaError(error ?? "Could not roll saved formula.");
       return;
     }
     executePlan(plan);
@@ -816,10 +986,15 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
       setIsRolling(true);
     } else if (ev.kind === "toss-all") {
       handleTrayRoll(ev.throwDir);
+    } else if (ev.kind === "forced-roll-consumed") {
+      setForcedRoll((prev) =>
+        prev.mode === "off" ? prev : { ...prev, mode: "off" }
+      );
     }
   };
 
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code !== "Space") return;
       if (settingsOpen || document.querySelector('[role="dialog"]')) return;
@@ -837,7 +1012,7 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleTrayRoll, settingsOpen]);
+  }, [isActive, handleTrayRoll, settingsOpen]);
 
   const handSummary =
     buildPlanFromHand(hand, modifier, advMode).plan?.label ?? "1d20";
@@ -852,6 +1027,14 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
       : handSummary;
 
   const hasDiceInTray = Boolean(latestRoll || isRolling || isHoldingDie);
+  const forcedRollLabel =
+    forcedRoll.mode === "off"
+      ? null
+      : forcedRoll.mode === "max"
+      ? "Max"
+      : forcedRoll.mode === "min"
+      ? "Min"
+      : String(forcedRoll.value);
 
   return (
     <div className="space-y-6">
@@ -951,9 +1134,17 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
-                  aria-label="Dice randomness and drop settings"
-                  title="Dice settings"
-                  className="h-7 w-7 inline-flex items-center justify-center rounded text-stone-300 hover:text-white hover:bg-white/10 transition-colors"
+                  aria-label="Dice randomness, drop, and preset result settings"
+                  title={
+                    forcedRollLabel
+                      ? `Dice settings · Preset: ${forcedRollLabel}`
+                      : "Dice settings"
+                  }
+                  className={`h-7 w-7 inline-flex items-center justify-center rounded transition-colors ${
+                    forcedRollLabel
+                      ? "text-amber-300 bg-amber-400/15 hover:bg-amber-400/25"
+                      : "text-stone-300 hover:text-white hover:bg-white/10"
+                  }`}
                 >
                   <SlidersHorizontal className="w-4 h-4" />
                 </button>
@@ -997,7 +1188,7 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
-                  title="Change randomness engine or drop behavior"
+                  title="Change randomness engine, drop behavior, or preset result"
                   className="font-mono text-stone-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   {diceSettings.randomnessEngine === "hybrid"
@@ -1008,6 +1199,33 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                     ? "Put Back"
                     : "Concealed Drop"}
                 </button>
+                {forcedRollLabel && (
+                  <span className="inline-flex items-center gap-1 font-mono text-amber-300 whitespace-nowrap shrink-0">
+                    <span className="text-stone-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      title="Edit preset roll result"
+                      className="hover:text-amber-200 transition-colors"
+                    >
+                      Preset: {forcedRollLabel}
+                      {forcedRoll.once ? " (1×)" : ""}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateForcedRoll({ ...forcedRoll, mode: "off" })
+                      }
+                      aria-label="Turn off preset roll result"
+                      title="Clear preset result"
+                      className="p-0.5 rounded hover:bg-white/10 text-amber-300/80 hover:text-white transition-colors"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                )}
                 <span className="hidden md:inline text-stone-600" aria-hidden="true">
                   /
                 </span>
@@ -1070,6 +1288,90 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
 
             {latestRoll && (
               <>
+                {/* Contextual Concentration or Death Save Outcome Banner */}
+                {latestRoll.check?.kind === "concentration" && (() => {
+                  const { dc, spellName } = latestRoll.check;
+                  const passed = latestRoll.total >= dc;
+                  const stillConcentrating = Boolean(
+                    concentrationSpell &&
+                      concentrationSpell.toLowerCase() === spellName.toLowerCase()
+                  );
+                  return (
+                    <div
+                      className={`rounded-md border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                        passed
+                          ? "border-lapis/45 dark:border-lapis-dark/45 bg-linen/70 dark:bg-soot text-ink dark:text-parchment"
+                          : "border-sienna/55 dark:border-brass/55 bg-linen/75 dark:bg-soot text-ink dark:text-parchment"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <span
+                          className={`font-semibold ${
+                            passed
+                              ? "text-lapis dark:text-lapis-dark"
+                              : "text-sienna dark:text-brass"
+                          }`}
+                        >
+                          {passed ? "Concentration Maintained" : "Concentration Failed"}
+                        </span>
+                        <span className="text-ink-muted dark:text-ash font-mono tabular-nums ml-2">
+                          {latestRoll.total} vs DC {dc} · {spellName}
+                        </span>
+                      </div>
+                      {!passed && stillConcentrating && (
+                        <button
+                          type="button"
+                          onClick={onDropConcentration}
+                          className="h-7 px-2.5 rounded border border-sienna/55 dark:border-brass/55 bg-paper dark:bg-obsidian text-xs font-medium text-sienna dark:text-brass hover:bg-sienna hover:text-white dark:hover:bg-brass dark:hover:text-obsidian transition-colors whitespace-nowrap shrink-0"
+                        >
+                          Drop Concentration
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {latestRoll.check?.kind === "death-save" && (() => {
+                  const keptD20 =
+                    latestRoll.dice.find((d) => d.die === "d20" && !d.dropped)
+                      ?.value ?? latestRoll.total;
+                  const isSuccess = keptD20 >= 10;
+                  const summary =
+                    keptD20 === 20
+                      ? "Natural 20 · Regained 1 HP and cleared death saves"
+                      : keptD20 === 1
+                      ? "Natural 1 · Recorded 2 failures on Sheet"
+                      : isSuccess
+                      ? `Success (${keptD20}) · Recorded 1 success on Sheet`
+                      : `Failure (${keptD20}) · Recorded 1 failure on Sheet`;
+                  return (
+                    <div
+                      className={`rounded-md border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                        isSuccess
+                          ? "border-lapis/45 dark:border-lapis-dark/45 bg-linen/70 dark:bg-soot"
+                          : "border-sienna/55 dark:border-brass/55 bg-linen/75 dark:bg-soot"
+                      }`}
+                    >
+                      <span
+                        className={`font-medium ${
+                          isSuccess
+                            ? "text-lapis dark:text-lapis-dark"
+                            : "text-sienna dark:text-brass"
+                        }`}
+                      >
+                        {summary}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onOpenSheet}
+                        className="font-medium text-lapis dark:text-lapis-dark hover:underline whitespace-nowrap shrink-0"
+                      >
+                        View Sheet
+                      </button>
+                    </div>
+                  );
+                })()}
+
                 <div className="flex flex-wrap gap-2">
                   {latestRoll.dice.map((die) => {
                     const isTrayHovered = hoveredTrayGroupId === die.groupId;
@@ -1363,6 +1665,74 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                   </div>
                 </div>
 
+                {/* Saved Custom Rolls Strip (Synced from Sheet) */}
+                {sheet.savedRolls.length > 0 && (
+                  <div className="pt-3 border-t border-limestone/80 dark:border-charcoal-border/80 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium uppercase tracking-wider text-ink-muted dark:text-ash">
+                        Saved Rolls
+                      </p>
+                      <button
+                        type="button"
+                        onClick={onOpenSheet}
+                        className="text-[11px] font-medium text-lapis dark:text-lapis-dark hover:underline"
+                      >
+                        Edit on Sheet
+                      </button>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1.5 pr-1">
+                      {sheet.savedRolls.map((entry) => {
+                        const resolvedPrimary = resolveFormulaTokens(
+                          entry.formula,
+                          sheet,
+                          casterLevel
+                        );
+                        const resolvedSecondary = entry.secondaryFormula
+                          ? resolveFormulaTokens(
+                              entry.secondaryFormula,
+                              sheet,
+                              casterLevel
+                            )
+                          : "";
+                        return (
+                          <div
+                            key={entry.id}
+                            className="inline-flex items-stretch rounded border border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian overflow-hidden divide-x divide-limestone/80 dark:divide-charcoal-border/80"
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSavedRollClick(entry, "primary")
+                              }
+                              title={`Roll ${entry.name} (${resolvedPrimary})`}
+                              className="h-7 px-2 inline-flex items-center gap-1.5 text-xs text-ink dark:text-parchment hover:bg-linen dark:hover:bg-soot transition-colors whitespace-nowrap"
+                            >
+                              <span className="font-medium">{entry.name}</span>
+                              <span className="font-mono text-[11px] text-lapis dark:text-lapis-dark">
+                                {resolvedPrimary}
+                              </span>
+                            </button>
+                            {resolvedSecondary && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSavedRollClick(entry, "secondary")
+                                }
+                                title={`Roll ${entry.name} ${
+                                  entry.secondaryLabel || "Damage"
+                                } (${resolvedSecondary})`}
+                                className="h-7 px-2 inline-flex items-center text-[11px] font-mono text-sienna dark:text-brass hover:bg-linen dark:hover:bg-soot transition-colors whitespace-nowrap"
+                              >
+                                {resolvedSecondary}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Custom Formula Input */}
                 <form
                   onSubmit={handleFormulaSubmit}
@@ -1383,7 +1753,7 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                         setFormulaInput(e.target.value);
                         if (formulaError) setFormulaError(null);
                       }}
-                      placeholder="e.g. 2d20kh1+7 or 1d8+1d6+4"
+                      placeholder="e.g. 2d20kh1+7 or 1d20+DEX+PB"
                       className="flex-1 h-9 rounded-md border border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian px-2.5 text-xs font-mono text-ink dark:text-parchment placeholder:text-ink-muted/70 dark:placeholder:text-ash/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lapis dark:focus-visible:ring-lapis-dark"
                     />
                     <button
@@ -1409,6 +1779,9 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
                 rolledSpells={rolledSpells}
                 casterLevel={casterLevel}
                 slotState={slotState}
+                sheet={sheet}
+                onUpdateSheet={onUpdateSheet}
+                onOpenSheet={onOpenSheet}
                 advMode={advMode}
                 onChangeAdvMode={setAdvMode}
                 selectedSpell={selectedSpell}
@@ -1510,7 +1883,9 @@ export const DiceRollerView: React.FC<DiceRollerViewProps> = ({
       <DiceSettingsModal
         isOpen={settingsOpen}
         settings={diceSettings}
+        forcedRoll={forcedRoll}
         onChange={handleUpdateDiceSettings}
+        onChangeForcedRoll={handleUpdateForcedRoll}
         onClose={() => setSettingsOpen(false)}
       />
     </div>

@@ -24,6 +24,8 @@ interface MetamagicViewProps {
   casterLevel: number;
   slotState: SpellSlotState;
   sorcery: SorceryState;
+  concentrationSpell: string | null;
+  needsHpRest: boolean;
   onSpendSorceryPoints: (amount: number, label?: string) => void;
   onRegainSorceryPoints: (amount: number) => void;
   onSetCustomMaxSorcery: (nextMax: number) => void;
@@ -52,6 +54,8 @@ export const MetamagicView: React.FC<MetamagicViewProps> = ({
   casterLevel,
   slotState,
   sorcery,
+  concentrationSpell,
+  needsHpRest,
   onSpendSorceryPoints,
   onRegainSorceryPoints,
   onSetCustomMaxSorcery,
@@ -111,7 +115,12 @@ export const MetamagicView: React.FC<MetamagicViewProps> = ({
 
   const totalUsedSlots = activeSlotLevels.reduce((sum, e) => sum + e.used, 0);
   const totalBonusSlots = activeSlotLevels.reduce((sum, e) => sum + e.bonus, 0);
-  const canLongRest = usedPoints > 0 || totalUsedSlots > 0 || totalBonusSlots > 0;
+  const canLongRest =
+    usedPoints > 0 ||
+    totalUsedSlots > 0 ||
+    totalBonusSlots > 0 ||
+    Boolean(concentrationSpell) ||
+    needsHpRest;
 
   const toggleRuleExpand = (id: string) => {
     setExpandedRuleIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -163,7 +172,7 @@ export const MetamagicView: React.FC<MetamagicViewProps> = ({
             type="button"
             onClick={onLongRest}
             disabled={!canLongRest}
-            title="Restore sorcery points and spell slots, clear temporary created slots, and drop concentration"
+            title="Long Rest: restore HP, sorcery points & spell slots, clear Temp HP, temporary slots & death saves, and drop concentration"
             className={`h-9 px-3.5 inline-flex items-center gap-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap ${
               canLongRest
                 ? "border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian text-ink dark:text-parchment hover:border-lapis dark:hover:border-lapis-dark hover:text-lapis dark:hover:text-lapis-dark"

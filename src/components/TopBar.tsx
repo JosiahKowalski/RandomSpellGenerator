@@ -103,6 +103,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     };
   }, [openMenu]);
 
+  const isSheetActive = activeView === "sheet";
   const isSpellsActive = SPELLS_VIEWS.includes(activeView);
   const isSetupActive = SETUP_VIEWS.includes(activeView);
   const isDiceActive = activeView === "dice";
@@ -114,8 +115,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="sticky top-0 z-30 bg-paper/92 dark:bg-obsidian/92 backdrop-blur-md border-b border-limestone dark:border-charcoal-border">
-      <div className="max-w-[1320px] mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3 sm:gap-6">
-        {/* Zone 1: Compact Archival Brand Lockup */}
+      <div className="max-w-[1320px] mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-6">
+        {/* Zone 1: Compact Brand Lockup */}
         <button
           type="button"
           onClick={() => handleSelectNav("spellbook")}
@@ -165,17 +166,31 @@ export const TopBar: React.FC<TopBarProps> = ({
               strokeWidth="1.2"
             />
           </svg>
-          <span className="hidden sm:inline font-serif text-lg font-semibold tracking-tight text-ink dark:text-parchment">
+          <span className="hidden md:inline font-serif text-lg font-semibold tracking-tight text-ink dark:text-parchment">
             Spell Randomizer
           </span>
         </button>
 
-        {/* Zone 2: Nested 3-Pillar Recessed Switcher (Works cleanly on desktop & mobile) */}
+        {/* Zone 2: Nested 4-Slot Recessed Switcher (Sheet | Spells | Dice | Setup) */}
         <nav
           aria-label="Primary workspaces"
           className="inline-flex items-center gap-0.5 sm:gap-1 p-1 rounded-lg bg-linen dark:bg-soot border border-limestone/90 dark:border-charcoal-border"
         >
-          {/* Group 1: Spells (Spellbook · Metamagic · Ring) */}
+          {/* Slot 1: Sheet (Direct 1-click access) */}
+          <button
+            type="button"
+            onClick={() => handleSelectNav("sheet")}
+            aria-current={isSheetActive ? "page" : undefined}
+            className={`h-8 px-2 sm:px-3.5 inline-flex items-center gap-1.5 rounded-md text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lapis dark:focus-visible:ring-lapis-dark ${
+              isSheetActive
+                ? "bg-paper dark:bg-obsidian text-ink dark:text-parchment shadow-xs"
+                : "text-ink-muted dark:text-ash hover:text-ink dark:hover:text-parchment"
+            }`}
+          >
+            <span>Sheet</span>
+          </button>
+
+          {/* Group 2: Spells (Spellbook · Metamagic · Ring) */}
           <div className="relative" ref={spellsRef}>
             <button
               type="button"
@@ -185,7 +200,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               aria-expanded={openMenu === "spells"}
               aria-haspopup="menu"
               aria-current={isSpellsActive ? "page" : undefined}
-              className={`h-8 px-2.5 sm:px-3.5 inline-flex items-center gap-1.5 rounded-md text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lapis dark:focus-visible:ring-lapis-dark ${
+              className={`h-8 px-2 sm:px-3.5 inline-flex items-center gap-1 sm:gap-1.5 rounded-md text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-lapis dark:focus-visible:ring-lapis-dark ${
                 isSpellsActive
                   ? "bg-paper dark:bg-obsidian text-ink dark:text-parchment shadow-xs"
                   : "text-ink-muted dark:text-ash hover:text-ink dark:hover:text-parchment"

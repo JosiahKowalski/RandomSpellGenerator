@@ -40,6 +40,9 @@ interface SpellbookViewProps {
   slotState: SpellSlotState;
   sorcery: SorceryState;
   concentrationSpell: string | null;
+  conSaveBonus: number;
+  warCaster: boolean;
+  needsHpRest: boolean;
   rollHistory: RollHistoryEntry[];
   lastSlotFlash?: { level: number; seq: number } | null;
   onRollAll: () => void;
@@ -60,6 +63,7 @@ interface SpellbookViewProps {
   onRegainSorceryPoints: (amount: number) => void;
   onLongRest: () => void;
   onDropConcentration: () => void;
+  onConcentrationCheck: (damage: number) => void;
   onRestoreRollHistory: (entryId: string) => void;
   onClearRollHistory: () => void;
 }
@@ -94,6 +98,9 @@ export const SpellbookView: React.FC<SpellbookViewProps> = ({
   slotState,
   sorcery,
   concentrationSpell,
+  conSaveBonus,
+  warCaster,
+  needsHpRest,
   rollHistory,
   lastSlotFlash,
   onRollAll,
@@ -114,6 +121,7 @@ export const SpellbookView: React.FC<SpellbookViewProps> = ({
   onRegainSorceryPoints,
   onLongRest,
   onDropConcentration,
+  onConcentrationCheck,
   onRestoreRollHistory,
   onClearRollHistory,
 }) => {
@@ -1038,6 +1046,9 @@ export const SpellbookView: React.FC<SpellbookViewProps> = ({
           sorcery={sorcery}
           concentrationSpell={concentrationSpell}
           concentrationSpellObj={concentrationSpellObj}
+          conSaveBonus={conSaveBonus}
+          warCaster={warCaster}
+          needsHpRest={needsHpRest}
           lastSlotFlash={lastSlotFlash}
           onExpendSlot={onExpendSlot}
           onRecoverSlot={onRecoverSlot}
@@ -1048,6 +1059,7 @@ export const SpellbookView: React.FC<SpellbookViewProps> = ({
           onOpenMetamagic={onOpenMetamagic}
           onLongRest={onLongRest}
           onDropConcentration={onDropConcentration}
+          onConcentrationCheck={onConcentrationCheck}
           onOpenSpell={onOpenSpell}
         />
 

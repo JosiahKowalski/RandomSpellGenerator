@@ -136,6 +136,93 @@ service cloud.firestore {
         && cfg.activePreset is string && cfg.activePreset.size() <= 40;
     }
 
+    function isValidAbilityScore(val) {
+      return val is int && val >= 1 && val <= 30;
+    }
+
+    function isValidOverrides(ov) {
+      return ov is map
+        && ov.keys().hasAll(['spellAttack', 'saveDC', 'spellMod', 'initiativeBonus'])
+        && ov.keys().hasOnly(['spellAttack', 'saveDC', 'spellMod', 'initiativeBonus'])
+        && (ov.spellAttack == null || (ov.spellAttack is int && ov.spellAttack >= -10 && ov.spellAttack <= 30))
+        && (ov.saveDC == null || (ov.saveDC is int && ov.saveDC >= 1 && ov.saveDC <= 40))
+        && (ov.spellMod == null || (ov.spellMod is int && ov.spellMod >= -10 && ov.spellMod <= 20))
+        && (ov.initiativeBonus == null || (ov.initiativeBonus is int && ov.initiativeBonus >= -15 && ov.initiativeBonus <= 25));
+    }
+
+    function isValidSavedRollEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['id', 'name', 'category', 'formula', 'secondaryLabel', 'secondaryFormula'])
+        && entry.keys().hasOnly(['id', 'name', 'category', 'formula', 'secondaryLabel', 'secondaryFormula'])
+        && entry.id is string && entry.id.size() > 0 && entry.id.size() <= 80
+        && entry.name is string && entry.name.size() > 0 && entry.name.size() <= 60
+        && entry.category is string && entry.category in ['attack', 'damage', 'check', 'other']
+        && entry.formula is string && entry.formula.size() > 0 && entry.formula.size() <= 60
+        && entry.secondaryLabel is string && entry.secondaryLabel.size() <= 40
+        && entry.secondaryFormula is string && entry.secondaryFormula.size() <= 60;
+    }
+
+    function isValidSavedRolls(list) {
+      return list is list
+        && list.size() <= 24
+        && (list.size() == 0 || isValidSavedRollEntry(list[0]));
+    }
+
+    function isValidSheet(sheet) {
+      return sheet is map
+        && sheet.keys().hasAll([
+          'name',
+          'abilities',
+          'saveProficiencies',
+          'spellcastingAbility',
+          'overrides',
+          'armorClass',
+          'hp',
+          'deathSaves',
+          'warCaster',
+          'savedRolls'
+        ])
+        && sheet.keys().hasOnly([
+          'name',
+          'abilities',
+          'saveProficiencies',
+          'spellcastingAbility',
+          'overrides',
+          'armorClass',
+          'hp',
+          'deathSaves',
+          'warCaster',
+          'savedRolls'
+        ])
+        && sheet.name is string && sheet.name.size() <= 60
+        && sheet.abilities is map
+        && sheet.abilities.keys().hasAll(['str', 'dex', 'con', 'int', 'wis', 'cha'])
+        && sheet.abilities.keys().hasOnly(['str', 'dex', 'con', 'int', 'wis', 'cha'])
+        && isValidAbilityScore(sheet.abilities.str)
+        && isValidAbilityScore(sheet.abilities.dex)
+        && isValidAbilityScore(sheet.abilities.con)
+        && isValidAbilityScore(sheet.abilities.int)
+        && isValidAbilityScore(sheet.abilities.wis)
+        && isValidAbilityScore(sheet.abilities.cha)
+        && isValidStringList(sheet.saveProficiencies, 6)
+        && sheet.spellcastingAbility is string && sheet.spellcastingAbility in ['int', 'wis', 'cha']
+        && isValidOverrides(sheet.overrides)
+        && sheet.armorClass is int && sheet.armorClass >= 1 && sheet.armorClass <= 40
+        && sheet.hp is map
+        && sheet.hp.keys().hasAll(['max', 'current', 'temp'])
+        && sheet.hp.keys().hasOnly(['max', 'current', 'temp'])
+        && sheet.hp.max is int && sheet.hp.max >= 1 && sheet.hp.max <= 999
+        && sheet.hp.current is int && sheet.hp.current >= 0 && sheet.hp.current <= 999
+        && sheet.hp.temp is int && sheet.hp.temp >= 0 && sheet.hp.temp <= 999
+        && sheet.deathSaves is map
+        && sheet.deathSaves.keys().hasAll(['successes', 'failures'])
+        && sheet.deathSaves.keys().hasOnly(['successes', 'failures'])
+        && sheet.deathSaves.successes is int && sheet.deathSaves.successes >= 0 && sheet.deathSaves.successes <= 3
+        && sheet.deathSaves.failures is int && sheet.deathSaves.failures >= 0 && sheet.deathSaves.failures <= 3
+        && sheet.warCaster is bool
+        && isValidSavedRolls(sheet.savedRolls);
+    }
+
     function isValidGrimoireSave(data, userId) {
       return data.keys().hasAll([
           'ownerId',
@@ -160,6 +247,7 @@ service cloud.firestore {
           'concentrationSpell',
           'rollHistory',
           'config',
+          'sheet',
           'createdAt',
           'updatedAt'
         ])
@@ -175,6 +263,7 @@ service cloud.firestore {
         && isValidConcentrationSpell(data.concentrationSpell)
         && isValidRollHistory(data.rollHistory)
         && isValidConfig(data.config)
+        && (!('sheet' in data) || isValidSheet(data.sheet))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -222,6 +311,7 @@ service cloud.firestore {
           'concentrationSpell',
           'rollHistory',
           'config',
+          'sheet',
           'updatedAt'
         ]);
 

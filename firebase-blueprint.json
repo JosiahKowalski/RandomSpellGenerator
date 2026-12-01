@@ -56,6 +56,10 @@
           "type": "object",
           "description": "Randomizer rules including casterLevel, maxSpellLevel, canRitualCast, levelCounts, classWeights, multiClassRule, schoolWeights, and component exclusions"
         },
+        "sheet": {
+          "type": "object",
+          "description": "Compact table sheet state storing character name, ability scores, saving throw proficiencies, spellcasting ability, optional stat overrides, AC, HP/Temp HP, death saves, War Caster toggle, and up to 24 saved custom rolls"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

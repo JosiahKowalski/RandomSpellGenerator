@@ -8,7 +8,8 @@ Keep this file up to date and check it before adding new UI sections, labels, or
 - **No internal/changelog copy in UI**: Never display bug-fix notes, technical changelogs, or internal implementation details in modals or panels.
 
 ## Navigation Structure
-- Top bar uses a compact single-row segmented switcher with nested groups so the header stays clean as new sections (like `Character`) are added:
+- Top bar uses a compact single-row segmented switcher with nested groups so the header stays clean:
+  - `Sheet` → quick table sheet (stats, saves, initiative, HP/Temp HP, concentration check, death saves, saved rolls)
   - `Spells` → `Spellbook`, `Metamagic`, `Ring of Spell Storing`
   - `Dice` → standalone 3D dice tray
   - `Setup` → `Spell Pool`, `Randomizer Rules`

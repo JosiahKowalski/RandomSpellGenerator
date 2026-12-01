@@ -28,6 +28,62 @@ export interface DiceCastHandoff {
   alreadyCast: boolean;
 }
 
+export type DiceQuickRollCheck =
+  | { kind: "concentration"; dc: number; spellName: string; damage: number }
+  | { kind: "death-save" };
+
+export interface DiceQuickRollHandoff {
+  id: number;
+  label: string;
+  formula: string;
+  advMode?: "normal" | "advantage" | "disadvantage";
+  check?: DiceQuickRollCheck;
+}
+
+export type AbilityKey = "str" | "dex" | "con" | "int" | "wis" | "cha";
+export type CastingAbilityKey = "int" | "wis" | "cha";
+export type SavedRollCategory = "attack" | "damage" | "check" | "other";
+
+export interface SavedRollEntry {
+  id: string;
+  name: string;
+  category: SavedRollCategory;
+  formula: string;
+  secondaryLabel: string;
+  secondaryFormula: string;
+}
+
+export interface TableSheetOverrides {
+  spellAttack: number | null;
+  saveDC: number | null;
+  spellMod: number | null;
+  initiativeBonus: number | null;
+}
+
+export interface TableSheetHp {
+  max: number;
+  current: number;
+  temp: number;
+}
+
+export interface TableSheetDeathSaves {
+  successes: number;
+  failures: number;
+}
+
+export interface TableSheetState {
+  name: string;
+  abilities: Record<AbilityKey, number>;
+  saveProficiencies: AbilityKey[];
+  spellcastingAbility: CastingAbilityKey;
+  overrides: TableSheetOverrides;
+  armorClass: number;
+  hp: TableSheetHp;
+  deathSaves: TableSheetDeathSaves;
+  warCaster: boolean;
+  savedRolls: SavedRollEntry[];
+}
+
 export interface StoredRingSpell {
   id: string;
   spellName: string;
@@ -103,6 +159,7 @@ export interface GrimoireSnapshot {
   concentrationSpell: string | null;
   rollHistory: RollHistoryEntry[];
   config: RandomizerConfig;
+  sheet: TableSheetState;
   updatedAt: string;
 }
 
@@ -118,6 +175,7 @@ export interface RollResult {
 }
 
 export type AppView =
+  | "sheet"
   | "spellbook"
   | "metamagic"
   | "dice"

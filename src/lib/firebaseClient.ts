@@ -21,6 +21,7 @@ import {
   sanitizeSpellSlots,
   sanitizeStringList,
 } from "./spellEngine";
+import { sanitizeTableSheet } from "./sheetEngine";
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -169,6 +170,7 @@ export async function loadCloudGrimoire(
       concentrationSpell: sanitizeConcentrationSpell(data.concentrationSpell),
       rollHistory: sanitizeRollHistory(data.rollHistory),
       config: cleanConfig,
+      sheet: sanitizeTableSheet(data.sheet),
       updatedAt: updatedTs?.toDate
         ? updatedTs.toDate().toISOString()
         : new Date().toISOString(),
@@ -201,6 +203,7 @@ export async function saveCloudGrimoire(
     snapshot.concentrationSpell
   );
   const sanitizedHistory = sanitizeRollHistory(snapshot.rollHistory);
+  const sanitizedSheet = sanitizeTableSheet(snapshot.sheet);
 
   try {
     const existingSnap = await getDoc(docRef);
@@ -214,6 +217,7 @@ export async function saveCloudGrimoire(
         concentrationSpell: sanitizedConcentration,
         rollHistory: sanitizedHistory,
         config: sanitizedConfig,
+        sheet: sanitizedSheet,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -227,6 +231,7 @@ export async function saveCloudGrimoire(
         concentrationSpell: sanitizedConcentration,
         rollHistory: sanitizedHistory,
         config: sanitizedConfig,
+        sheet: sanitizedSheet,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });

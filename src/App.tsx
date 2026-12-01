@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   GoogleAuthProvider,
   onAuthStateChanged,
@@ -10,6 +10,7 @@ import { X } from "lucide-react";
 import {
   AppView,
   DiceCastHandoff,
+  DiceQuickRollHandoff,
   GrimoireSnapshot,
   LevelShortfall,
   RandomizerConfig,
@@ -18,9 +19,11 @@ import {
   Spell,
   SpellSlotState,
   StoredRingSpell,
+  TableSheetState,
   ThemeMode,
 } from "./types/spell";
 import {
+  casterLevelToMaxSpellLevel,
   createZeroSlotMap,
   CUSTOM_CATALOG_KEY,
   DEFAULT_CONFIG,
@@ -52,6 +55,14 @@ import {
   validateImportPayload,
 } from "./lib/spellEngine";
 import {
+  buildInitialSheetWithLegacyMigration,
+  cloneTableSheet,
+  DEFAULT_TABLE_SHEET,
+  formatSigned,
+  getConcentrationDC,
+  getDerivedSheetStats,
+} from "./lib/sheetEngine";
+import {
   auth,
   isCloudSyncConfigured,
   isUnauthorizedDomainError,
@@ -61,6 +72,7 @@ import {
   testFirestoreConnection,
 } from "./lib/firebaseClient";
 import { TopBar, WorkspaceSubNav } from "./components/TopBar";
+import { SheetView } from "./components/SheetView";
 import { SpellbookView } from "./components/SpellbookView";
 import { MetamagicView } from "./components/MetamagicView";
 import { DiceRollerView } from "./components/DiceRollerView";
@@ -142,6 +154,10 @@ function createEmptyLocalSnapshot(): GrimoireSnapshot {
     concentrationSpell: null,
     rollHistory: [],
     config: { ...DEFAULT_CONFIG },
+    sheet: buildInitialSheetWithLegacyMigration(
+      undefined,
+      DEFAULT_CONFIG.casterLevel
+    ),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -166,6 +182,10 @@ function loadLocalSnapshot(): GrimoireSnapshot {
       concentrationSpell: sanitizeConcentrationSpell(parsed.concentrationSpell),
       rollHistory: sanitizeRollHistory(parsed.rollHistory),
       config: cleanConfig,
+      sheet: buildInitialSheetWithLegacyMigration(
+        parsed.sheet,
+        cleanConfig.casterLevel
+      ),
       updatedAt:
         typeof parsed.updatedAt === "string"
           ? parsed.updatedAt
@@ -189,7 +209,7 @@ export default function App() {
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [isCustomCatalog, setIsCustomCatalog] = useState(false);
 
-  // Spellbook, Slots, History & Ring State
+  // Spellbook, Slots, History, Ring & Table Sheet State
   const [knownSpellNames, setKnownSpellNames] = useState<string[]>(
     initialLocal.knownSpellNames
   );
@@ -210,10 +230,14 @@ export default function App() {
     initialLocal.rollHistory
   );
   const [config, setConfig] = useState<RandomizerConfig>(initialLocal.config);
+  const [sheet, setSheet] = useState<TableSheetState>(initialLocal.sheet);
   const [shortfalls, setShortfalls] = useState<LevelShortfall[]>([]);
   const [selectedSpell, setSelectedSpell] = useState<Spell | null>(null);
   const [pendingDiceCast, setPendingDiceCast] =
     useState<DiceCastHandoff | null>(null);
+  const [pendingQuickRoll, setPendingQuickRoll] =
+    useState<DiceQuickRollHandoff | null>(null);
+  const [diceMounted, setDiceMounted] = useState<boolean>(false);
   const [lastSlotFlash, setLastSlotFlash] = useState<{
     level: number;
     seq: number;
@@ -259,6 +283,33 @@ export default function App() {
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [activeView]);
+
+  // Latch DiceRollerView mounted once visited, and prewarm it during idle time after initial load
+  // so clicking Roll on Sheet or Spells launches the 3D tray instantaneously with zero WebGL cold start.
+  useEffect(() => {
+    if (activeView === "dice") {
+      setDiceMounted(true);
+    }
+  }, [activeView]);
+
+  useEffect(() => {
+    if (isCatalogLoading || catalogError || diceMounted) return;
+    const win = window as Window & {
+      requestIdleCallback?: (
+        cb: () => void,
+        opts?: { timeout: number }
+      ) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(() => setDiceMounted(true), {
+        timeout: 400,
+      });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => setDiceMounted(true), 220);
+    return () => window.clearTimeout(timer);
+  }, [isCatalogLoading, catalogError, diceMounted]);
 
   // Load bundled or custom CSV catalog
   const loadBundledCatalog = useCallback(async () => {
@@ -354,6 +405,7 @@ export default function App() {
       concentrationSpell,
       rollHistory,
       config,
+      sheet,
       updatedAt: new Date().toISOString(),
     };
     try {
@@ -370,7 +422,20 @@ export default function App() {
     concentrationSpell,
     rollHistory,
     config,
+    sheet,
   ]);
+
+  const localHasAnyDataRef = useRef(false);
+  localHasAnyDataRef.current =
+    knownSpellNames.length > 0 ||
+    rolledSpellNames.length > 0 ||
+    ringSpells.length > 0 ||
+    sheet.savedRolls.length > 0 ||
+    sheet.name.trim().length > 0 ||
+    sheet.armorClass !== DEFAULT_TABLE_SHEET.armorClass ||
+    sheet.hp.max !== DEFAULT_TABLE_SHEET.hp.max ||
+    sheet.hp.current !== DEFAULT_TABLE_SHEET.hp.current ||
+    sheet.hp.temp > 0;
 
   // Validate Firestore connection once on boot & subscribe to auth state
   useEffect(() => {
@@ -408,12 +473,8 @@ export default function App() {
                 })
           );
 
-          // Auto-hydrate if local workspace is empty so mobile/tablet pickup is seamless
-          const localIsEmpty =
-            knownSpellNames.length === 0 &&
-            rolledSpellNames.length === 0 &&
-            ringSpells.length === 0;
-          if (localIsEmpty) {
+          // Auto-hydrate only if the live local workspace is still completely untouched
+          if (!localHasAnyDataRef.current) {
             setKnownSpellNames(cloudSave.knownSpellNames);
             setRolledSpellNames(cloudSave.rolledSpellNames);
             setRingSpells(cloudSave.ringSpells);
@@ -422,7 +483,8 @@ export default function App() {
             setConcentrationSpell(cloudSave.concentrationSpell);
             setRollHistory(cloudSave.rollHistory);
             setConfig(cloudSave.config);
-            showToast("Loaded saved spells from Google Cloud.");
+            setSheet(cloudSave.sheet);
+            showToast("Loaded saved data from Google Cloud.");
           }
         }
       } catch (err) {
@@ -462,6 +524,22 @@ export default function App() {
     () => filterSpellPool(catalog, config),
     [catalog, config]
   );
+
+  const concentrationSpellObj = useMemo(() => {
+    if (!concentrationSpell) return null;
+    return catalogByName.get(concentrationSpell.toLowerCase()) ?? null;
+  }, [concentrationSpell, catalogByName]);
+
+  const derivedSheetStats = useMemo(
+    () => getDerivedSheetStats(sheet, config.casterLevel),
+    [sheet, config.casterLevel]
+  );
+
+  const needsHpRest =
+    sheet.hp.current < sheet.hp.max ||
+    sheet.hp.temp > 0 ||
+    sheet.deathSaves.successes > 0 ||
+    sheet.deathSaves.failures > 0;
 
   // Handlers
   const handleRollAll = () => {
@@ -725,6 +803,7 @@ export default function App() {
     const previousSlots = cloneSlotState(spellSlots);
     const previousSorcery = cloneSorceryState(sorcery);
     const previousConc = concentrationSpell;
+    const previousSheet = cloneTableSheet(sheet);
 
     setSpellSlots((prev) => ({
       ...prev,
@@ -735,17 +814,125 @@ export default function App() {
       ...prev,
       usedPoints: 0,
     }));
+    setSheet((prev) => ({
+      ...prev,
+      hp: {
+        max: prev.hp.max,
+        current: prev.hp.max,
+        temp: 0,
+      },
+      deathSaves: {
+        successes: 0,
+        failures: 0,
+      },
+    }));
     setConcentrationSpell(null);
 
     const msg = previousConc
-      ? `Long rest complete — slots & sorcery points restored, dropped ${previousConc}.`
-      : "Long rest complete — spell slots & sorcery points restored.";
+      ? `Long rest complete — HP, slots & sorcery restored, dropped ${previousConc}.`
+      : "Long rest complete — HP, spell slots & sorcery points restored.";
     showToast(msg, "Undo", () => {
       setSpellSlots(previousSlots);
       setSorcery(previousSorcery);
+      setSheet(previousSheet);
       setConcentrationSpell(previousConc);
     });
   };
+
+  // Sheet Level Sync + Quick Roll Handoff + Death Save Auto-Resolution
+  const handleChangeLevelFromSheet = (nextLevel: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.round(nextLevel)));
+    setConfig((prev) => ({
+      ...prev,
+      casterLevel: clamped,
+      maxSpellLevel: casterLevelToMaxSpellLevel(clamped),
+    }));
+  };
+
+  const handleQuickRoll = useCallback(
+    (handoff: Omit<DiceQuickRollHandoff, "id">) => {
+      setPendingDiceCast(null);
+      setPendingQuickRoll({
+        ...handoff,
+        id: Date.now() + Math.random(),
+      });
+      setActiveView("dice");
+    },
+    []
+  );
+
+  const handleConcentrationCheckFromSpellbook = (damage: number) => {
+    if (!concentrationSpell) return;
+    const dc = getConcentrationDC(damage);
+    const mode = sheet.warCaster ? "advantage" : "normal";
+    const prefix = mode === "advantage" ? "2d20kh1" : "1d20";
+    const conBonus = derivedSheetStats.saveBonuses.con;
+    const formula =
+      conBonus === 0 ? prefix : `${prefix}${formatSigned(conBonus)}`;
+    handleQuickRoll({
+      label: `Concentration · ${concentrationSpell} (DC ${dc})${
+        mode === "advantage" ? " (Adv)" : ""
+      }`,
+      formula,
+      advMode: mode,
+      check: {
+        kind: "concentration",
+        dc,
+        spellName: concentrationSpell,
+        damage,
+      },
+    });
+  };
+
+  const handleResolveDeathSave = useCallback(
+    (rawD20: number) => {
+      setSheet((prev) => {
+        const snapshotBefore = cloneTableSheet(prev);
+        let next: TableSheetState;
+        let notice: string;
+
+        if (rawD20 === 20) {
+          next = {
+            ...prev,
+            hp: { ...prev.hp, current: Math.max(1, prev.hp.current) },
+            deathSaves: { successes: 0, failures: 0 },
+          };
+          notice = "Death Save: Natural 20 — regained 1 HP.";
+        } else if (rawD20 === 1) {
+          const failures = Math.min(3, prev.deathSaves.failures + 2);
+          next = {
+            ...prev,
+            deathSaves: { ...prev.deathSaves, failures },
+          };
+          notice = `Death Save: Natural 1 — ${failures}/3 failures.`;
+        } else if (rawD20 >= 10) {
+          const successes = Math.min(3, prev.deathSaves.successes + 1);
+          next = {
+            ...prev,
+            deathSaves: { ...prev.deathSaves, successes },
+          };
+          notice =
+            successes >= 3
+              ? "Death Save: Stabilized (3/3 successes)."
+              : `Death Save: Success (${successes}/3).`;
+        } else {
+          const failures = Math.min(3, prev.deathSaves.failures + 1);
+          next = {
+            ...prev,
+            deathSaves: { ...prev.deathSaves, failures },
+          };
+          notice = `Death Save: Failure (${failures}/3).`;
+        }
+
+        window.setTimeout(() => {
+          showToast(notice, "Undo", () => setSheet(snapshotBefore));
+        }, 0);
+
+        return next;
+      });
+    },
+    [showToast]
+  );
 
   // Sorcery Points, Metamagic & Flexible Casting Handlers
   const getCurrentMaxSorcery = () =>
@@ -1182,6 +1369,7 @@ export default function App() {
         concentrationSpell,
         rollHistory,
         config,
+        sheet,
         updatedAt: new Date().toISOString(),
       });
       const nowLabel = new Date().toLocaleTimeString([], {
@@ -1215,6 +1403,7 @@ export default function App() {
       setConcentrationSpell(cloudSave.concentrationSpell);
       setRollHistory(cloudSave.rollHistory);
       setConfig(cloudSave.config);
+      setSheet(cloudSave.sheet);
       setShortfalls([]);
       const ts = new Date(cloudSave.updatedAt);
       setLastSyncedLabel(
@@ -1260,6 +1449,7 @@ export default function App() {
       concentrationSpell,
       rollHistory,
       config,
+      sheet,
       updatedAt: new Date().toISOString(),
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
@@ -1292,6 +1482,7 @@ export default function App() {
       setConcentrationSpell(validated.concentrationSpell);
       setRollHistory(validated.rollHistory);
       setConfig(validated.config);
+      setSheet(validated.sheet);
       setShortfalls([]);
       showToast("Restored backup from JSON.");
     } catch {
@@ -1385,6 +1576,21 @@ export default function App() {
               ringUsedLevels={ringUsedLevels}
             />
 
+            {activeView === "sheet" && (
+              <SheetView
+                sheet={sheet}
+                casterLevel={config.casterLevel}
+                concentrationSpell={concentrationSpell}
+                concentrationSpellObj={concentrationSpellObj}
+                onUpdateSheet={setSheet}
+                onChangeLevel={handleChangeLevelFromSheet}
+                onQuickRoll={handleQuickRoll}
+                onDropConcentration={handleDropConcentration}
+                onOpenSpell={setSelectedSpell}
+                onLongRest={handleLongRest}
+              />
+            )}
+
             {activeView === "spellbook" && (
               <SpellbookView
                 catalog={catalog}
@@ -1396,6 +1602,9 @@ export default function App() {
                 slotState={spellSlots}
                 sorcery={sorcery}
                 concentrationSpell={concentrationSpell}
+                conSaveBonus={derivedSheetStats.saveBonuses.con}
+                warCaster={sheet.warCaster}
+                needsHpRest={needsHpRest}
                 rollHistory={rollHistory}
                 lastSlotFlash={lastSlotFlash}
                 onRollAll={handleRollAll}
@@ -1416,6 +1625,7 @@ export default function App() {
                 onRegainSorceryPoints={handleRegainSorceryPoints}
                 onLongRest={handleLongRest}
                 onDropConcentration={handleDropConcentration}
+                onConcentrationCheck={handleConcentrationCheckFromSpellbook}
                 onRestoreRollHistory={handleRestoreRollHistory}
                 onClearRollHistory={handleClearRollHistory}
               />
@@ -1426,6 +1636,8 @@ export default function App() {
                 casterLevel={config.casterLevel}
                 slotState={spellSlots}
                 sorcery={sorcery}
+                concentrationSpell={concentrationSpell}
+                needsHpRest={needsHpRest}
                 onSpendSorceryPoints={handleSpendSorceryPoints}
                 onRegainSorceryPoints={handleRegainSorceryPoints}
                 onSetCustomMaxSorcery={handleSetCustomMaxSorcery}
@@ -1438,18 +1650,32 @@ export default function App() {
               />
             )}
 
-            {activeView === "dice" && (
-              <DiceRollerView
-                catalog={catalog}
-                knownSpells={knownSpells}
-                rolledSpells={rolledSpells}
-                casterLevel={config.casterLevel}
-                slotState={spellSlots}
-                initialCastHandoff={pendingDiceCast}
-                onClearInitialCastHandoff={() => setPendingDiceCast(null)}
-                onCastSpell={handleCastSpell}
-                onOpenSpell={setSelectedSpell}
-              />
+            {(diceMounted || activeView === "dice") && (
+              <div
+                className={activeView === "dice" ? undefined : "hidden"}
+                aria-hidden={activeView !== "dice"}
+              >
+                <DiceRollerView
+                  isActive={activeView === "dice"}
+                  catalog={catalog}
+                  knownSpells={knownSpells}
+                  rolledSpells={rolledSpells}
+                  casterLevel={config.casterLevel}
+                  slotState={spellSlots}
+                  sheet={sheet}
+                  onUpdateSheet={setSheet}
+                  onOpenSheet={() => setActiveView("sheet")}
+                  concentrationSpell={concentrationSpell}
+                  onDropConcentration={handleDropConcentration}
+                  onResolveDeathSave={handleResolveDeathSave}
+                  initialCastHandoff={pendingDiceCast}
+                  onClearInitialCastHandoff={() => setPendingDiceCast(null)}
+                  initialQuickRollHandoff={pendingQuickRoll}
+                  onClearInitialQuickRollHandoff={() => setPendingQuickRoll(null)}
+                  onCastSpell={handleCastSpell}
+                  onOpenSpell={setSelectedSpell}
+                />
+              </div>
             )}
 
             {activeView === "ring" && (

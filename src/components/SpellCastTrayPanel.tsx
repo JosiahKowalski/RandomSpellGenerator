@@ -9,9 +9,14 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { Spell, SpellSlotState } from "../types/spell";
+import { Spell, SpellSlotState, TableSheetState } from "../types/spell";
 import { SPELL_LEVELS } from "../lib/constants";
 import { getEffectiveMaxSlots } from "../lib/spellEngine";
+import {
+  ABILITY_META,
+  formatSigned,
+  getDerivedSheetStats,
+} from "../lib/sheetEngine";
 import {
   buildSpellRollFormula,
   getCantripTierMultiplier,
@@ -25,47 +30,15 @@ import {
 } from "../lib/aiSpellRollCache";
 import { useAiAvailability } from "../lib/useAiAvailability";
 
-const CASTER_STATS_STORAGE_KEY = "arcane_ledger_spellcast_stats_v1";
-
-interface CasterStats {
-  spellAttack: number;
-  saveDC: number;
-  spellMod: number;
-}
-
-const DEFAULT_CASTER_STATS: CasterStats = {
-  spellAttack: 7,
-  saveDC: 15,
-  spellMod: 4,
-};
-
-function loadCasterStats(): CasterStats {
-  try {
-    const raw = localStorage.getItem(CASTER_STATS_STORAGE_KEY);
-    if (!raw) return DEFAULT_CASTER_STATS;
-    const parsed = JSON.parse(raw);
-    return {
-      spellAttack: Number.isFinite(Number(parsed.spellAttack))
-        ? Math.max(-5, Math.min(25, Math.round(Number(parsed.spellAttack))))
-        : DEFAULT_CASTER_STATS.spellAttack,
-      saveDC: Number.isFinite(Number(parsed.saveDC))
-        ? Math.max(8, Math.min(30, Math.round(Number(parsed.saveDC))))
-        : DEFAULT_CASTER_STATS.saveDC,
-      spellMod: Number.isFinite(Number(parsed.spellMod))
-        ? Math.max(-5, Math.min(15, Math.round(Number(parsed.spellMod))))
-        : DEFAULT_CASTER_STATS.spellMod,
-    };
-  } catch {
-    return DEFAULT_CASTER_STATS;
-  }
-}
-
 export interface SpellCastTrayPanelProps {
   catalog: Spell[];
   knownSpells: Spell[];
   rolledSpells: Spell[];
   casterLevel: number;
   slotState: SpellSlotState;
+  sheet: TableSheetState;
+  onUpdateSheet: (updater: (prev: TableSheetState) => TableSheetState) => void;
+  onOpenSheet: () => void;
   advMode: "normal" | "advantage" | "disadvantage";
   onChangeAdvMode: (mode: "normal" | "advantage" | "disadvantage") => void;
   selectedSpell: Spell | null;
@@ -88,6 +61,9 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
   rolledSpells,
   casterLevel,
   slotState,
+  sheet,
+  onUpdateSheet,
+  onOpenSheet,
   advMode,
   onChangeAdvMode,
   selectedSpell,
@@ -127,21 +103,27 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
       ? initialCastLevel
       : minLevel;
   });
-  const [stats, setStats] = useState<CasterStats>(loadCasterStats);
+
+  const derived = useMemo(
+    () => getDerivedSheetStats(sheet, casterLevel),
+    [sheet, casterLevel]
+  );
+  const stats = {
+    spellAttack: derived.spellAttack,
+    saveDC: derived.saveDC,
+    spellMod: derived.spellMod,
+  };
+  const hasSpellOverride =
+    sheet.overrides.spellAttack !== null ||
+    sheet.overrides.saveDC !== null ||
+    sheet.overrides.spellMod !== null;
+
   const aiAvailable = useAiAvailability();
   const showAiFeatures = aiAvailable === true;
   const [aiCacheVersion, setAiCacheVersion] = useState<number>(0);
   const [aiLoading, setAiLoading] = useState<boolean>(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(CASTER_STATS_STORAGE_KEY, JSON.stringify(stats));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [stats]);
 
   // Sync cast level, crit, spent cue, and in-flight AI parse whenever selected spell or handoff changes
   useEffect(() => {
@@ -312,17 +294,18 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Compact Caster Stats Summary + Toggleable Editor */}
+      {/* Compact Caster Stats Summary (Synced with Sheet) + Inline Overrides */}
       <div className="rounded-md border border-limestone dark:border-charcoal-border bg-paper dark:bg-obsidian px-3 py-2 space-y-2.5">
         <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-ink-muted dark:text-ash">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-ink-muted dark:text-ash">
             <span>
               Atk{" "}
               <strong className="font-mono text-ink dark:text-parchment">
-                {stats.spellAttack >= 0
-                  ? `+${stats.spellAttack}`
-                  : stats.spellAttack}
+                {formatSigned(stats.spellAttack)}
               </strong>
+              {sheet.overrides.spellAttack !== null && (
+                <span className="text-sienna dark:text-brass ml-0.5">*</span>
+              )}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -330,13 +313,19 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
               <strong className="font-mono text-ink dark:text-parchment">
                 {stats.saveDC}
               </strong>
+              {sheet.overrides.saveDC !== null && (
+                <span className="text-sienna dark:text-brass ml-0.5">*</span>
+              )}
             </span>
             <span aria-hidden="true">·</span>
             <span>
               Mod{" "}
               <strong className="font-mono text-ink dark:text-parchment">
-                {stats.spellMod >= 0 ? `+${stats.spellMod}` : stats.spellMod}
+                {formatSigned(stats.spellMod)}
               </strong>
+              {sheet.overrides.spellMod !== null && (
+                <span className="text-sienna dark:text-brass ml-0.5">*</span>
+              )}
             </span>
           </div>
 
@@ -346,74 +335,121 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
             className="inline-flex items-center gap-1 text-xs font-medium text-lapis dark:text-lapis-dark hover:underline whitespace-nowrap shrink-0"
           >
             <SlidersHorizontal className="w-3 h-3" />
-            <span>{editingStats ? "Done" : "Edit"}</span>
+            <span>{editingStats ? "Done" : "Override"}</span>
           </button>
         </div>
 
         {editingStats && (
-          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-limestone/70 dark:border-charcoal-border/70">
-            {(
-              [
-                {
-                  key: "spellAttack",
-                  label: "Attack",
-                  format: (v: number) => (v >= 0 ? `+${v}` : String(v)),
-                  min: -5,
-                  max: 25,
-                },
-                {
-                  key: "saveDC",
-                  label: "Save DC",
-                  format: (v: number) => String(v),
-                  min: 8,
-                  max: 30,
-                },
-                {
-                  key: "spellMod",
-                  label: "Mod",
-                  format: (v: number) => (v >= 0 ? `+${v}` : String(v)),
-                  min: -5,
-                  max: 15,
-                },
-              ] as const
-            ).map((item) => (
-              <div key={item.key} className="space-y-1">
-                <span className="block text-[11px] text-ink-muted dark:text-ash">
-                  {item.label}
-                </span>
-                <div className="flex items-center justify-between gap-1">
+          <div className="space-y-2.5 pt-2 border-t border-limestone/70 dark:border-charcoal-border/70">
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  {
+                    key: "spellAttack",
+                    label: "Attack",
+                    current: stats.spellAttack,
+                    autoVal: derived.autoSpellAttack,
+                    format: (v: number) => formatSigned(v),
+                    min: -10,
+                    max: 30,
+                  },
+                  {
+                    key: "saveDC",
+                    label: "Save DC",
+                    current: stats.saveDC,
+                    autoVal: derived.autoSaveDC,
+                    format: (v: number) => String(v),
+                    min: 1,
+                    max: 40,
+                  },
+                  {
+                    key: "spellMod",
+                    label: "Mod",
+                    current: stats.spellMod,
+                    autoVal: derived.autoSpellMod,
+                    format: (v: number) => formatSigned(v),
+                    min: -10,
+                    max: 20,
+                  },
+                ] as const
+              ).map((item) => {
+                const step = (delta: number) => {
+                  const next = Math.max(
+                    item.min,
+                    Math.min(item.max, item.current + delta)
+                  );
+                  onUpdateSheet((prev) => ({
+                    ...prev,
+                    overrides: {
+                      ...prev.overrides,
+                      [item.key]: next === item.autoVal ? null : next,
+                    },
+                  }));
+                };
+                return (
+                  <div key={item.key} className="space-y-1">
+                    <span className="block text-[11px] text-ink-muted dark:text-ash">
+                      {item.label}
+                    </span>
+                    <div className="flex items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        onClick={() => step(-1)}
+                        aria-label={`Decrease ${item.label}`}
+                        className="h-6 w-6 rounded border border-limestone dark:border-charcoal-border font-mono text-xs text-ink dark:text-parchment hover:bg-linen dark:hover:bg-soot"
+                      >
+                        −
+                      </button>
+                      <span className="font-mono tabular-nums text-xs font-semibold text-ink dark:text-parchment">
+                        {item.format(item.current)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => step(1)}
+                        aria-label={`Increase ${item.label}`}
+                        className="h-6 w-6 rounded border border-limestone dark:border-charcoal-border font-mono text-xs text-ink dark:text-parchment hover:bg-linen dark:hover:bg-soot"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted dark:text-ash">
+              <span>
+                Auto from Lv.{casterLevel} {ABILITY_META[sheet.spellcastingAbility].short}
+              </span>
+              <div className="flex items-center gap-2.5 shrink-0">
+                {hasSpellOverride && (
                   <button
                     type="button"
                     onClick={() =>
-                      setStats((prev) => ({
+                      onUpdateSheet((prev) => ({
                         ...prev,
-                        [item.key]: Math.max(item.min, prev[item.key] - 1),
+                        overrides: {
+                          ...prev.overrides,
+                          spellAttack: null,
+                          saveDC: null,
+                          spellMod: null,
+                        },
                       }))
                     }
-                    aria-label={`Decrease ${item.label}`}
-                    className="h-6 w-6 rounded border border-limestone dark:border-charcoal-border font-mono text-xs text-ink dark:text-parchment hover:bg-linen dark:hover:bg-soot"
+                    className="font-medium text-sienna dark:text-brass hover:underline"
                   >
-                    −
+                    Reset Auto
                   </button>
-                  <span className="font-mono tabular-nums text-xs font-semibold text-ink dark:text-parchment">
-                    {item.format(stats[item.key])}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setStats((prev) => ({
-                        ...prev,
-                        [item.key]: Math.min(item.max, prev[item.key] + 1),
-                      }))
-                    }
-                    aria-label={`Increase ${item.label}`}
-                    className="h-6 w-6 rounded border border-limestone dark:border-charcoal-border font-mono text-xs text-ink dark:text-parchment hover:bg-linen dark:hover:bg-soot"
-                  >
-                    +
-                  </button>
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenSheet}
+                  className="font-medium text-lapis dark:text-lapis-dark hover:underline"
+                >
+                  Edit on Sheet
+                </button>
               </div>
-            ))}
+            </div>
           </div>
         )}
       </div>
@@ -612,7 +648,12 @@ export const SpellCastTrayPanel: React.FC<SpellCastTrayPanelProps> = ({
                 >
                   <Dices className="w-4 h-4" />
                   <span>
-                    Roll Attack · 1d20
+                    Roll Attack ·{" "}
+                    {advMode === "advantage"
+                      ? "2d20kh1"
+                      : advMode === "disadvantage"
+                      ? "2d20kl1"
+                      : "1d20"}
                     {stats.spellAttack >= 0
                       ? `+${stats.spellAttack}`
                       : stats.spellAttack}

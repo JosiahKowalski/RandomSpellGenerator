@@ -18,10 +18,13 @@ import {
   cryptoRandomRange,
   cryptoUniformQuaternion,
   DEFAULT_DICE_SETTINGS,
+  DEFAULT_FORCED_ROLL,
   DiceTraySettings,
   drawCryptoFaceValue,
   findSymmetryRotation,
+  ForcedRollConfig,
   getPolyhedronSymmetryGroup,
+  resolveForcedFaceValue,
 } from "./diceRandomness";
 
 export interface RollDieRequest {
@@ -45,7 +48,8 @@ export interface TrayInteractionEvent {
     | "toss-die"
     | "toss-all"
     | "cancel-grab"
-    | "hover-die";
+    | "hover-die"
+    | "forced-roll-consumed";
   groupId?: string | null;
   concealed?: boolean;
   throwDir?: { x: number; z: number };
@@ -178,23 +182,32 @@ const _tiltQuat = new THREE.Quaternion();
 const _tiltEuler = new THREE.Euler();
 const _tmpQuatRand = new THREE.Quaternion();
 
+let cachedSoftwareWebGL: boolean | null = null;
+
 function detectSoftwareWebGL(): boolean {
+  if (cachedSoftwareWebGL !== null) return cachedSoftwareWebGL;
   try {
     const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2");
-    if (!gl) return true;
+    if (!gl) {
+      cachedSoftwareWebGL = true;
+      return true;
+    }
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) || "");
     gl.getExtension("WEBGL_lose_context")?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    cachedSoftwareWebGL =
+      /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    return cachedSoftwareWebGL;
   } catch {
+    cachedSoftwareWebGL = true;
     return true;
   }
 }
 
 function createFeltTexture(maxAnisotropy: number): THREE.CanvasTexture {
-  const size = 512;
+  const size = 256;
   const canvas = document.createElement("canvas");
   canvas.width = size;
   canvas.height = size;
@@ -228,14 +241,14 @@ function createFeltTexture(maxAnisotropy: number): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(3, 2);
+  tex.repeat.set(6, 4);
   tex.anisotropy = maxAnisotropy;
   tex.needsUpdate = true;
   return tex;
 }
 
 function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
-  const size = 512;
+  const size = 256;
   const canvas = document.createElement("canvas");
   canvas.width = size;
   canvas.height = size;
@@ -247,8 +260,8 @@ function createWalnutTexture(maxAnisotropy: number): THREE.CanvasTexture {
   // Organic wood grain bands
   for (let y = 0; y < size; y += 2) {
     const wave =
-      Math.sin(y * 0.045) * 10 +
-      Math.sin(y * 0.13) * 4 +
+      Math.sin(y * 0.09) * 10 +
+      Math.sin(y * 0.26) * 4 +
       (Math.random() - 0.5) * 6;
     const tone = Math.round(wave);
     ctx.fillStyle = `rgb(${Math.max(25, Math.min(95, 62 + tone))}, ${Math.max(
@@ -553,10 +566,16 @@ export class DiceTrayScene {
   private disposableResources: Array<{ dispose: () => void }> = [];
   private finishId: DiceFinishId = "lapis";
   private settings: DiceTraySettings = { ...DEFAULT_DICE_SETTINGS };
+  private forcedRoll: ForcedRollConfig = { ...DEFAULT_FORCED_ROLL };
   private maxAnisotropy = 4;
 
   private frameId = 0;
   private isRunningLoop = false;
+  private isActive = true;
+  private lastRenderWidth = 0;
+  private lastRenderHeight = 0;
+  private diceShaderCompiled = false;
+  private hybridSimBundle: SimWorldBundle | null = null;
   private simElapsed = 0;
   private lastTickMs = 0;
   private rollActive = false;
@@ -592,10 +611,12 @@ export class DiceTrayScene {
     initialFinish: DiceFinishId,
     onSettled: (results: LandedDieResult[]) => void,
     onInteraction?: (ev: TrayInteractionEvent) => void,
-    initialSettings?: DiceTraySettings
+    initialSettings?: DiceTraySettings,
+    initialActive = true
   ) {
     this.container = container;
     this.finishId = initialFinish;
+    this.isActive = initialActive;
     this.settings = initialSettings
       ? { ...initialSettings }
       : { ...DEFAULT_DICE_SETTINGS };
@@ -605,6 +626,8 @@ export class DiceTrayScene {
 
     const width = Math.max(300, container.clientWidth);
     const height = Math.max(260, container.clientHeight);
+    this.lastRenderWidth = width;
+    this.lastRenderHeight = height;
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
@@ -706,12 +729,48 @@ export class DiceTrayScene {
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
 
-    this.requestRender();
+    if (this.isActive) {
+      this.requestRender();
+    }
     this.schedulePrewarm(this.finishId);
+  }
+
+  public setActive(active: boolean, skipImmediateRender = false) {
+    if (this.disposed || this.isActive === active) return;
+    this.isActive = active;
+    if (!active) {
+      this.cancelPointerSession();
+      this.stopLoop();
+      this.renderBusy = false;
+      this.renderDirty = false;
+      return;
+    }
+
+    this.handleResize(false);
+    if (skipImmediateRender) return;
+    if (this.rollActive || this.returningDie) {
+      this.startLoop(true);
+    } else {
+      this.requestRender();
+    }
   }
 
   public setSettings(next: DiceTraySettings) {
     this.settings = { ...next };
+  }
+
+  public setForcedRoll(next: ForcedRollConfig) {
+    this.forcedRoll = { ...next };
+  }
+
+  private isForcedRollActive(): boolean {
+    return this.forcedRoll.mode !== "off";
+  }
+
+  private shouldUseSymmetryPreSim(): boolean {
+    return (
+      this.settings.randomnessEngine === "hybrid" || this.isForcedRollActive()
+    );
   }
 
   private buildDiceTrayVisuals() {
@@ -1014,12 +1073,23 @@ export class DiceTrayScene {
     // Warm symmetry table alongside geometry so Hybrid rolls have zero first-roll overhead
     getPolyhedronSymmetryGroup(bp);
 
-    // Eagerly upload face textures on hardware WebGL to prevent first-draw stall
+    // Eagerly upload face textures & compile the MeshPhysicalMaterial die shader once on hardware WebGL
+    // so the very first roll never stalls on GPU shader compilation
     if (!this.isSoftwareGl) {
       for (const tex of bp.textures) {
         this.renderer.initTexture(tex);
       }
-      this.renderer.initTexture(bp.concealedTexture);
+      if (!this.diceShaderCompiled && bp.materials.length > 0) {
+        const probe = new THREE.Mesh(bp.geometry, bp.materials[0]);
+        probe.position.set(0, -100, 0);
+        probe.castShadow = true;
+        probe.receiveShadow = true;
+        probe.frustumCulled = false;
+        this.scene.add(probe);
+        this.renderer.compile(this.scene, this.camera);
+        this.scene.remove(probe);
+        this.diceShaderCompiled = true;
+      }
     }
 
     this.blueprintCache.set(key, bp);
@@ -1070,20 +1140,20 @@ export class DiceTrayScene {
 
   private syncDieVisualMaterial(die: ActiveDie) {
     if (die.concealed) {
-      die.mesh.material = die.blueprint.concealedMaterials;
+      die.mesh.material = die.blueprint.getConcealedMaterials();
     } else if (
       this.pointerSession?.mode === "dragging-die" &&
       this.pointerSession.die === die
     ) {
-      die.mesh.material = die.blueprint.heldMaterials;
+      die.mesh.material = die.blueprint.getHeldMaterials();
     } else if (
       this.hoveredDie === die ||
       (this.externalHoverGroupId !== null &&
         die.groupId === this.externalHoverGroupId)
     ) {
-      die.mesh.material = die.blueprint.hoverMaterials;
+      die.mesh.material = die.blueprint.getHoverMaterials();
     } else if (die.dropped) {
-      die.mesh.material = die.blueprint.droppedMaterials;
+      die.mesh.material = die.blueprint.getDroppedMaterials();
     } else {
       die.mesh.material = die.blueprint.materials;
     }
@@ -1368,7 +1438,7 @@ export class DiceTrayScene {
     // Hide face numerals in-hand whenever Concealed Drop OR Hybrid Crypto engine is active
     const shouldConceal =
       this.settings.gentleDropMode === "concealed-drop" ||
-      this.settings.randomnessEngine === "hybrid";
+      this.shouldUseSymmetryPreSim();
     this.setDieConcealed(die, shouldConceal);
     die.dropped = false;
 
@@ -1666,8 +1736,8 @@ export class DiceTrayScene {
         angVel: releaseAngVel,
       };
 
-      // Hybrid Crypto-Guaranteed mode: pre-simulate this die's exact drop/flick, align via exact symmetry, then reveal & play
-      if (this.settings.randomnessEngine === "hybrid") {
+      // Symmetry-aligned pre-simulation (Hybrid mode or predetermined preset result)
+      if (this.shouldUseSymmetryPreSim()) {
         const obstacles = this.activeDice.filter((d) => d !== die);
         this.restoreDynamicBodyState(die, initState);
         const playback = this.runHybridPreSim([die], [initState], obstacles);
@@ -1796,8 +1866,28 @@ export class DiceTrayScene {
     this.pointerSession = null;
     this.hoveredDie = null;
     if (prevSession?.mode === "dragging-die") {
-      prevSession.die.concealed = false;
-      this.syncDieVisualMaterial(prevSession.die);
+      const die = prevSession.die;
+      die.concealed = false;
+      die.body.type = CANNON.Body.DYNAMIC;
+      die.body.mass = 1;
+      die.body.updateMassProperties();
+      die.body.position.set(
+        prevSession.originPos.x,
+        prevSession.originPos.y,
+        prevSession.originPos.z
+      );
+      die.body.quaternion.set(
+        prevSession.originQuat.x,
+        prevSession.originQuat.y,
+        prevSession.originQuat.z,
+        prevSession.originQuat.w
+      );
+      die.body.velocity.set(0, 0, 0);
+      die.body.angularVelocity.set(0, 0, 0);
+      die.mesh.position.copy(prevSession.originPos);
+      die.mesh.quaternion.copy(prevSession.originQuat);
+      this.syncDieVisualMaterial(die);
+      this.updateCursor();
     }
     if (prevHover) {
       this.syncDieVisualMaterial(prevHover);
@@ -1978,7 +2068,7 @@ export class DiceTrayScene {
       });
     });
 
-    if (this.settings.randomnessEngine === "hybrid") {
+    if (this.shouldUseSymmetryPreSim()) {
       const playback = this.runHybridPreSim(this.activeDice, initialStates, []);
       this.startHybridPlayback(playback);
       this.updateCursor();
@@ -2087,7 +2177,7 @@ export class DiceTrayScene {
       die.body.angularVelocity.set(spin.x, spin.y, spin.z);
     }
 
-    if (this.settings.randomnessEngine === "hybrid") {
+    if (this.shouldUseSymmetryPreSim()) {
       const targetSet = new Set(targets);
       const obstacles = this.activeDice.filter((d) => !targetSet.has(d));
       const playback = this.runHybridPreSim(
@@ -2112,31 +2202,37 @@ export class DiceTrayScene {
     initialStates: InitialBodyKinematics[],
     staticObstacles: ActiveDie[]
   ): HybridPlayback {
-    const sim = createTrayPhysicsWorld(8);
-
-    // Add settled neighboring dice as static obstacles so single-die tosses/rerolls bounce realistically
-    for (const obs of staticObstacles) {
-      const obsBody = new CANNON.Body({
-        type: CANNON.Body.STATIC,
-        material: sim.dieMaterial,
-        shape: obs.blueprint.shape,
-      });
-      obsBody.position.set(
-        obs.body.position.x,
-        obs.body.position.y,
-        obs.body.position.z
-      );
-      obsBody.quaternion.set(
-        obs.body.quaternion.x,
-        obs.body.quaternion.y,
-        obs.body.quaternion.z,
-        obs.body.quaternion.w
-      );
-      sim.world.addBody(obsBody);
+    if (!this.hybridSimBundle) {
+      this.hybridSimBundle = createTrayPhysicsWorld(8);
     }
+    const sim = this.hybridSimBundle;
+    const tempBodies: CANNON.Body[] = [];
 
-    const cues: HybridImpactCue[] = [];
-    let currentSimTime = 0;
+    try {
+      // Add settled neighboring dice as static obstacles so single-die tosses/rerolls bounce realistically
+      for (const obs of staticObstacles) {
+        const obsBody = new CANNON.Body({
+          type: CANNON.Body.STATIC,
+          material: sim.dieMaterial,
+          shape: obs.blueprint.shape,
+        });
+        obsBody.position.set(
+          obs.body.position.x,
+          obs.body.position.y,
+          obs.body.position.z
+        );
+        obsBody.quaternion.set(
+          obs.body.quaternion.x,
+          obs.body.quaternion.y,
+          obs.body.quaternion.z,
+          obs.body.quaternion.w
+        );
+        sim.world.addBody(obsBody);
+        tempBodies.push(obsBody);
+      }
+
+      const cues: HybridImpactCue[] = [];
+      let currentSimTime = 0;
 
     interface SimEntry {
       die: ActiveDie;
@@ -2186,6 +2282,7 @@ export class DiceTrayScene {
       );
 
       sim.world.addBody(body);
+      tempBodies.push(body);
 
       return {
         die,
@@ -2336,7 +2433,11 @@ export class DiceTrayScene {
     }
 
     // Apply exact rotational symmetry R_sym per die so the physical hull is unchanged
-    // at every frame while landing naturally on the cryptographically drawn target value!
+    // at every frame while landing naturally on the target face value (crypto or preset)!
+    const activeForced = this.isForcedRollActive()
+      ? { ...this.forcedRoll }
+      : null;
+
     const tracks: HybridDieTrack[] = entries.map((entry) => {
       const frames = new Float32Array(entry.samples);
       const lastOff = (recordedFrames - 1) * 7;
@@ -2348,7 +2449,24 @@ export class DiceTrayScene {
       );
 
       const simLandedValue = readLandedDieValue(entry.die.blueprint, _quat);
-      const targetValue = drawCryptoFaceValue(entry.die.blueprint);
+      const isPercentileOnes =
+        entry.die.blueprint.kind === "d10" &&
+        this.activeDice.some(
+          (d) =>
+            d.groupId === entry.die.groupId &&
+            d.blueprint.kind === "d10_tens"
+        );
+      const forcedTarget = activeForced
+        ? resolveForcedFaceValue(
+            entry.die.blueprint,
+            activeForced,
+            isPercentileOnes
+          )
+        : null;
+      const targetValue =
+        forcedTarget !== null
+          ? forcedTarget
+          : drawCryptoFaceValue(entry.die.blueprint);
       const symQuat = findSymmetryRotation(
         entry.die.blueprint,
         targetValue,
@@ -2375,6 +2493,11 @@ export class DiceTrayScene {
       return { die: entry.die, frames, targetValue };
     });
 
+    if (activeForced?.once) {
+      this.forcedRoll = { ...this.forcedRoll, mode: "off" };
+      this.onInteractionCallback?.({ kind: "forced-roll-consumed" });
+    }
+
     const duration = Math.max(
       HYBRID_FRAME_DT,
       (recordedFrames - 1) * HYBRID_FRAME_DT
@@ -2389,6 +2512,11 @@ export class DiceTrayScene {
       cues,
       nextCueIdx: 0,
     };
+    } finally {
+      for (const body of tempBodies) {
+        sim.world.removeBody(body);
+      }
+    }
   }
 
   private startHybridPlayback(playback: HybridPlayback) {
@@ -2570,7 +2698,7 @@ export class DiceTrayScene {
   // ---------- Loop & Simulation ----------
 
   private startLoop(renderFrameZero = false) {
-    if (this.disposed) return;
+    if (this.disposed || !this.isActive) return;
     if (this.isRunningLoop) {
       if (renderFrameZero) {
         this.lastTickMs = performance.now();
@@ -2955,19 +3083,28 @@ export class DiceTrayScene {
   }
 
   public requestRender() {
-    if (this.disposed || this.isRunningLoop) return;
+    if (this.disposed || !this.isActive || this.isRunningLoop) return;
     if (this.renderBusy) {
       this.renderDirty = true;
       return;
     }
     this.renderBusy = true;
     this.frameId = requestAnimationFrame(() => {
-      if (this.disposed) return;
+      if (this.disposed || !this.isActive) {
+        this.renderBusy = false;
+        this.renderDirty = false;
+        return;
+      }
       this.renderDirty = false;
       this.renderer.render(this.scene, this.camera);
       const done = () => {
         this.renderBusy = false;
-        if (this.renderDirty && !this.disposed && !this.isRunningLoop) {
+        if (
+          this.renderDirty &&
+          !this.disposed &&
+          this.isActive &&
+          !this.isRunningLoop
+        ) {
           this.requestRender();
         }
       };
@@ -2976,22 +3113,34 @@ export class DiceTrayScene {
     });
   }
 
-  private handleResize() {
-    if (this.disposed) return;
+  private handleResize(shouldRender = true) {
+    if (this.disposed || !this.isActive) return;
+    if (this.container.clientWidth === 0 || this.container.clientHeight === 0) {
+      return;
+    }
     const width = Math.max(260, this.container.clientWidth);
     const height = Math.max(240, this.container.clientHeight);
+    if (width === this.lastRenderWidth && height === this.lastRenderHeight) {
+      return;
+    }
+    this.lastRenderWidth = width;
+    this.lastRenderHeight = height;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
-    this.requestRender();
+    if (shouldRender) {
+      this.requestRender();
+    }
   }
 
   public dispose() {
     this.disposed = true;
+    this.isActive = false;
     this.cancelPrewarm();
     this.cancelPointerSession();
     this.returningDie = null;
     this.hybridPlayback = null;
+    this.hybridSimBundle = null;
     this.stopLoop();
     this.resizeObserver?.disconnect();
     const canvas = this.renderer.domElement;
